@@ -3,7 +3,18 @@ Copyright (c) 2026 Andrii Bilenko <bilenko.a.uni@gmail.com>.
 All rights reserved.
 -->
 
-# theory
+# theory (as of now only for kernel 2 - mastercard)
+
+| Scheme | Typical CL kernel (EMVCo) | Rough behavior vs your two |
+|--------|---------------------------|----------------------------|
+| **Visa** | Kernel 3 (qVSDC / VCPS) | Cryptogram (+ optional fDDA `9F4B`) in **GPO**; **no** GEN AC |
+| **Mastercard** | Kernel 2 (M/Chip) | Skinny GPO → READs → **GENERATE AC** (`AE`) |
+| **American Express** | Kernel 4 (Expresspay) | Own PDOL/tags (e.g. different risk/CVM objects); GPO + records; cryptogram/ODA rules **Amex-shaped**, not a copy of Visa or MC |
+| **UnionPay** | Kernel 5 | Own PDOL/AFL/AC path |
+| **JCB** | Kernel 5 (family overlap historically) | Own variant |
+| **Discover/DPAS** | Kernel 6 | Own |
+| **girocard / local** | Often proprietary or hybrid | Don’t assume PPSE→Visa/MC walk |
+
 
 Collis CardImage, FIME images - XML bank card images
 PICC = Proximity Integrated Circuit Card (NFC contactless card)

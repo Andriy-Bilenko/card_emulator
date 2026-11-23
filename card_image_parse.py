@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 MAGIC = b"T6P5"
-VERSION = 6
+VERSION = 7  # v6 MC profiles still unpack on device; new packs are v7
 FLAG_HAS_IMK = 0x01
 FLAG_HAS_LIVE_AC = 0x02
 FLAG_HAS_PSE = 0x04
@@ -40,18 +40,27 @@ MAX_SHARED_REC = 8
 MAX_APP_REC = 72  # Oshchad: 6 AFL + blind SFI5/6/11
 MAX_AID = 16
 MAX_FCI = 200
-MAX_GPO = 100
+MAX_GPO = 100  # stored static GPO (MC); Visa live-builds into CE_MAX_APDU_REC
 MAX_REC = 256  # CE_MAX_APDU_REC; >253 sent via TgSetMetaData chaining
 MAX_PAN = 10
 MAX_CDOL = 128
 MAX_ICC = 256
 MAX_IAD = 48
+MAX_TRACK2 = 20
+MAX_PDOL = 64
+MAX_NAME = 26
+MAX_CARD_AUTH = 16
 
 # App flag: Oshchad-style CRM (CID/IAD from P1+amount) + GET DATA walls
 FLAG_CRM_OSHCHAD = 0x20
+# App flag: GEN AC always AAC (visible decline demos); app-level only
+FLAG_FORCE_AAC = 0x80
+# App flag: Visa qVSDC — live TTQ GPO (crypto in GPO, no GEN AC)
+FLAG_QVSDC = 0x04
 
 NAME_TO_TAG: Dict[str, int] = {
     "AIP": 0x82,
+    "AFL": 0x94,
     "ApplicationCurrencyCode": 0x9F42,
     "ApplicationCurrencyExponent": 0x9F44,
     "ApplicationEffectiveDate": 0x5F25,
@@ -90,6 +99,10 @@ NAME_TO_TAG: Dict[str, int] = {
     "SignedStaticApplicationData": 0x93,
     "Track2DiscretionaryData": 0x9F20,
     "Track2EquivalentData": 0x57,
+    "PDOL": 0x9F38,
+    "CardAuthenticationRelatedData": 0x9F69,
+    "CardTransactionQualifiers": 0x9F6C,
+    "FormFactorIndicator": 0x9F6E,
     "CAPublicKeyIndex": 0x8F,
     "IssuerPublicKeyCertificate": 0x90,
     "IssuerPublicKeyRemainder": 0x92,
@@ -100,6 +113,32 @@ NAME_TO_TAG: Dict[str, int] = {
     "MagstripeApplicationVersionNumber": 0x9F6C,
     "MagStripeApplicationVersionNumber": 0x9F6C,
     "ApplicationVersionNumberMagstripe": 0x9F6C,
+    # --- EMV Book B / Collis leaf names that previously emitted empty tags ---
+    # Mastercard Mag-stripe / CVC3 bit maps (Collis MCHIP schema; EMVCo Book B
+    # Annex / M/Chip tag registry 9F62..9F67).
+    "PCVC3Track1": 0x9F62,
+    "PUNATCTrack1": 0x9F63,
+    "NATCTrack1": 0x9F64,
+    "PCVC3Track2": 0x9F65,
+    "PUNATCTrack2": 0x9F66,
+    "NATCTrack2": 0x9F67,
+    # Track 1 Data (EMV Book B Table A-x: tag 56 = Track 1 Equivalent Data);
+    # Collis uses three spellings for the same leaf.
+    "Track1DiscretionaryData": 0x56,
+    "Track1Data": 0x56,
+    "Track1": 0x56,
+    # EMV Book 3 Annex A: consecutive offline limits (lower 9F14 / upper 9F23).
+    "LowerConsecutiveOfflineLimit": 0x9F14,
+    "UpperConsecutiveOfflineLimit": 0x9F23,
+    # EMV Book 3 Annex B: Issuer Script Template 1/2 (tags 71/72).
+    "IssuerScriptTemplate1": 0x71,
+    "IssuerScriptTemplate2": 0x72,
+    # NOTE (Visa CTQ vs MC mag-stripe AVN): 9F6C is Visa Card Transaction
+    # Qualifiers (CardTransactionQualifiers above, authoritative for Visa).
+    # The three Magstripe*VersionNumber aliases also resolve to 9F6C only because
+    # the Collis MCHIP schema names MC "Mag-stripe Application Version Number"
+    # that way (EMV Book B / M/Chip: 9F6C); they are not Visa CTQ and no other
+    # name may be mapped onto 9F6C.
 }
 
 
@@ -107,14 +146,30 @@ def local(tag: str) -> str:
     return tag.rsplit("}", 1)[-1] if "}" in tag else tag
 
 
+def _looks_like_hex(text: str) -> bool:
+    """True if text is only hex digits with optional whitespace/colons (not ASCII labels)."""
+    cleaned = (
+        text.replace("\n", "")
+        .replace("\t", "")
+        .replace(" ", "")
+        .replace(":", "")
+    )
+    if not cleaned:
+        return False
+    return all(c in "0123456789abcdefABCDEF" for c in cleaned)
+
+
 def parse_hex(text: Optional[str]) -> bytes:
     if not text:
         return b""
-    parts = text.replace("\n", " ").replace("\t", " ").split()
+    # Collis DPAS/etc. put ASCII labels/tracks in named leaves — skip those.
+    if not _looks_like_hex(text):
+        return b""
+    parts = text.replace("\n", " ").replace("\t", " ").replace(":", " ").split()
     out = bytearray()
     for p in parts:
         p = p.strip()
-        if not p:
+        if not p:  # pragma: no cover (split() never yields empty parts)
             continue
         if len(p) % 2:
             p = "0" + p
@@ -136,6 +191,52 @@ def tlv(tag: int, value: bytes) -> bytes:
     if n <= 0xFF:
         return tb + bytes([0x81, n]) + value
     return tb + bytes([0x82, (n >> 8) & 0xFF, n & 0xFF]) + value
+
+
+def record_has_tlv_tag(data: bytes, want: int) -> bool:
+    """True if EMV TLV *tag* want appears (not raw byte in RSA blobs)."""
+
+    def walk(buf: bytes) -> bool:
+        i = 0
+        while i < len(buf):
+            if buf[i] in (0x00, 0xFF):
+                i += 1
+                continue
+            if i >= len(buf):  # pragma: no cover (guarded by while condition)
+                break
+            tag = buf[i]
+            i += 1
+            if tag & 0x1F == 0x1F:
+                if i >= len(buf):
+                    break
+                tag = (tag << 8) | buf[i]
+                i += 1
+                while i < len(buf) and (buf[i - 1] & 0x80):
+                    tag = (tag << 8) | buf[i]
+                    i += 1
+            if i >= len(buf):
+                break
+            ln = buf[i]
+            i += 1
+            if ln & 0x80:
+                n = ln & 0x7F
+                if i + n > len(buf):
+                    break
+                ln = 0
+                for _ in range(n):
+                    ln = (ln << 8) | buf[i]
+                    i += 1
+            if tag == want:
+                return True
+            if i + ln > len(buf):
+                break
+            if tag in (0x70, 0x77, 0x6F):
+                if walk(buf[i : i + ln]):
+                    return True
+            i += ln
+        return False
+
+    return walk(data)
 
 
 def parse_tag_text(s: str) -> int:
@@ -169,6 +270,7 @@ class Record:
     sfi: int
     rec: int
     data: bytes
+    oda: bool = False  # OfflineDataAuthentication from RecordTemplate
 
 
 @dataclass
@@ -194,6 +296,17 @@ class AppProfile:
     icc_n: bytes = b""
     icc_d: bytes = b""
     icc_e: bytes = b""
+    # v7 Visa qVSDC extras (empty for MC)
+    track2: bytes = b""
+    pdol: bytes = b""
+    cardholder: bytes = b""
+    ctq: bytes = b""
+    ffi: bytes = b""
+    cvn: int = 0
+    dki: int = 0
+    aip_oda: bytes = b""
+    afl_oda: bytes = b""
+    card_auth: bytes = b""  # 9F69
 
 
 @dataclass
@@ -206,26 +319,82 @@ class Profile:
     ppse_source: str = "derived"  # "xml" | "derived"
 
 
+# Collis often repeats these with a later all-zero stub; keep the real value.
+_KEEP_NONZERO_NAMES = frozenset({"CPR", "CardholderVerificationStatus"})
+
+
+def _merge_named_hex(dst: Dict[str, bytes], src: Dict[str, bytes]) -> None:
+    """Merge named hex maps.
+
+    - Empty never clobbers a non-empty value.
+    - For CPR (and similar): all-zero never clobbers a prior non-zero
+      (Collis DPAS <CPR>80 AB</CPR> then <CPR>00 00</CPR>).
+    - Otherwise later non-empty wins (incl. intentional priority 00).
+    """
+    for name, val in src.items():
+        prev = dst.get(name)
+        if prev is None:
+            dst[name] = val
+            continue
+        if not val:
+            continue  # empty does not clobber
+        if (
+            name in _KEEP_NONZERO_NAMES
+            and prev
+            and all(b == 0 for b in val)
+            and any(b != 0 for b in prev)
+        ):
+            continue
+        dst[name] = val
+
+
 def collect_named_hex_deep(parent: ET.Element) -> Dict[str, bytes]:
-    """Leaf hex from element text and/or Text= attribute (Collis SSAD etc.)."""
+    """Leaf hex from element text and/or Text= attribute (Collis SSAD etc.).
+
+    DOCS-PURE: never overwrite a non-empty value with empty (Collis often has
+    both a filled LanguagePreference and a later empty <LanguagePreference/>).
+    ApplicationLabel may be ASCII (not hex) in DPAS/JCB Collis dumps — keep
+    those bytes as tag 50 content (Book 3 alphanumeric label), not invent.
+    All-zero must not clobber earlier non-zero (Collis DPAS CPR).
+    """
     out: Dict[str, bytes] = {}
     for el in parent.iter():
         name = local(el.tag)
         if name in ("Tag", "Template", "InjectedData"):
             continue
         attr_raw = el.attrib.get("Text")
-        attr_hex = parse_hex(attr_raw) if attr_raw is not None else b""
-        text_hex = parse_hex(el.text) if el.text else b""
         if attr_raw is not None:
-            # Prefer Text= even when empty (explicit); non-empty wins over child text
-            out[name] = attr_hex
-        elif len(el) == 0:
-            out[name] = text_hex
+            attr_hex = parse_hex(attr_raw)
+            _merge_named_hex(out, {name: attr_hex})
+            continue
+        if len(el) != 0:
+            continue
+        text_hex = parse_hex(el.text) if el.text else b""
+        if not text_hex and el.text and el.text.strip():
+            # Non-hex leaf text (e.g. ApplicationLabel "DPAS MS Mode")
+            text_hex = el.text.strip().encode("ascii", errors="replace")
+        _merge_named_hex(out, {name: text_hex})
     return out
 
 
-def build_from_template(node: ET.Element, values: Dict[int, bytes]) -> bytes:
-    """Build TLV body; honor Collis InjectedData (raw bytes After/Before tag)."""
+def build_from_template(
+    node: ET.Element,
+    values: Dict[int, bytes],
+    *,
+    omit_empty: bool = False,
+    entries: Optional[List[Dict[int, bytes]]] = None,
+) -> bytes:
+    """Build TLV body; honor Collis InjectedData (raw bytes After/Before tag).
+
+    omit_empty=True: skip primitive tags with no value (FCI/PPSE only). Collis
+    ADF FCI often lists empty 9F6E; FEIG Entry Point then returns
+    EMPTY_CANDIDATE_LIST (DF8115 …1C) after SELECT. Do not use for records —
+    magstripe skeletons may intentionally omit values per tag.
+
+    entries (PPSE only): per-app value overrides. The first Directory Entry
+    (TemplateTag 61) child of a parent is the prototype and is emitted once per
+    entry; further sibling 61 templates are dropped (they were placeholders).
+    """
     # Before-injections keyed by tag int
     before: Dict[int, bytes] = {}
     for child in list(node):
@@ -239,17 +408,38 @@ def build_from_template(node: ET.Element, values: Dict[int, bytes]) -> bytes:
         before[parse_tag_text(t)] = parse_hex(child.attrib.get("Text") or child.text)
 
     out = bytearray()
+    entry_done = False
     for child in list(node):
         name = local(child.tag)
+        if (
+            entries is not None
+            and name == "Template"
+            and parse_tag_text(child.attrib.get("TemplateTag", "70")) == 0x61
+        ):
+            if not entry_done:
+                entry_done = True
+                for ev in entries:
+                    inner = build_from_template(
+                        child, {**values, **ev}, omit_empty=omit_empty
+                    )
+                    if inner or not omit_empty:
+                        out.extend(tlv(0x61, inner))
+            continue
         if name == "Tag":
             tag = parse_tag_text(child.text or "")
             if tag in before:
                 out.extend(before[tag])
             val = values.get(tag, b"")
+            if omit_empty and not val:
+                continue
             out.extend(tlv(tag, val))
         elif name == "Template":
             ttag = parse_tag_text(child.attrib.get("TemplateTag", "70"))
-            inner = build_from_template(child, values)
+            inner = build_from_template(
+                child, values, omit_empty=omit_empty, entries=entries
+            )
+            if omit_empty and not inner:
+                continue
             out.extend(tlv(ttag, inner))
         elif name == "InjectedData":
             place = (child.attrib.get("Place") or "After").strip().lower()
@@ -306,7 +496,7 @@ def extract_icc_rsa(keys_el: Optional[ET.Element]) -> Tuple[bytes, bytes, bytes]
         return b"", b"", b""
     if len(n) != len(d):
         return b"", b"", b""
-    if not e:
+    if not e:  # pragma: no cover (e defaults to 03 above)
         e = b"\x03"
     if len(e) > 3:
         e = e[-3:]
@@ -320,6 +510,7 @@ def parse_afl_from_app(app: ET.Element) -> bytes:
     aflist = find_child(app, "AFLList")
     if aflist is not None:
         preferred = None
+        non_oda = None
         first = None
         for e in children_named(aflist, "AFLEntry"):
             raw = parse_hex(e.attrib.get("Text") or e.text)
@@ -327,38 +518,152 @@ def parse_afl_from_app(app: ET.Element) -> bytes:
                 continue
             if first is None:
                 first = raw
-            typ = (e.attrib.get("Type") or "").upper()
-            if any(
+            typ = (e.attrib.get("Type") or "").upper().replace(" ", "")
+            if typ in ("QVSDC_NONODA", "NONODA"):
+                non_oda = raw
+            elif preferred is None and any(
                 x in typ
                 for x in ("QVSDC", "VSDC", "CONTACTLESS", "CL", "PAYPASS", "PAYWAVE")
             ):
                 preferred = raw
-                break
-        return preferred or first or b""
+        # Prefer exact NonODA before substring qVSDC (avoids picking ODA AFL)
+        return non_oda or preferred or first or b""
+    return b""
+
+
+def parse_aip_list(app: ET.Element, named: Dict[str, bytes]) -> Tuple[bytes, bytes]:
+    """Return (aip_default/nonoda, aip_oda)."""
+    aip = named.get("AIP", b"")
+    aip_oda = b""
+    aip_list = None
+    for c in app.iter():
+        if local(c.tag) == "AIPList":
+            aip_list = c
+            break
+    if aip_list is not None:
+        for e in children_named(aip_list, "AIPEntry"):
+            raw = parse_hex(e.attrib.get("Text") or e.text)
+            if not raw:
+                continue
+            typ = (e.attrib.get("Type") or "").upper().replace(" ", "")
+            if typ in ("QVSDC_NONODA", "NONODA"):
+                aip = raw
+            elif typ == "QVSDC" and "NON" not in typ:
+                aip_oda = raw
+    return aip, aip_oda
+
+
+def parse_afl_list_oda(app: ET.Element) -> bytes:
+    aflist = find_child(app, "AFLList")
+    if aflist is None:
+        return b""
+    for e in children_named(aflist, "AFLEntry"):
+        typ = (e.attrib.get("Type") or "").upper().replace(" ", "")
+        if typ == "QVSDC":
+            return parse_hex(e.attrib.get("Text") or e.text)
     return b""
 
 
 def afl_from_records(records: List[Record]) -> bytes:
-    by_sfi: Dict[int, List[int]] = {}
+    """Build AFL (tag 94 value) from present records.
+
+    - One entry per contiguous record run (do not span holes — READ would 6A83).
+    - Byte4 (EMV Book 3 Table 33 / 10.2): number of records, *starting with the
+      record in byte 2*, that participate in offline data authentication. ODA
+      records are therefore counted as the consecutive ODA records at the start
+      of the entry; a run is split where an ODA record follows a non-ODA record
+      so no ODA record is ever left uncounted (and never counted out of order).
+    - EMV: ODA entries must appear *first* in the AFL (before non-ODA reads).
+    """
+    by_sfi: Dict[int, List[Record]] = {}
     for r in records:
-        by_sfi.setdefault(r.sfi, []).append(r.rec)
-    out = bytearray()
-    for sfi in sorted(by_sfi):
-        recs = sorted(by_sfi[sfi])
-        out.append((sfi & 0x1F) << 3)
-        out.append(recs[0] & 0xFF)
-        out.append(recs[-1] & 0xFF)
-        out.append(0)
-    return bytes(out)
+        by_sfi.setdefault(r.sfi, []).append(r)
+
+    def runs_for(oda_only: Optional[bool]) -> bytes:
+        """oda_only True=ODA runs, False=non-ODA, None=all."""
+        chunk = bytearray()
+        for sfi in sorted(by_sfi):
+            recs = sorted(by_sfi[sfi], key=lambda x: x.rec)
+            if oda_only is None:
+                filtered = recs
+            else:  # pragma: no cover (only runs_for(None) is used)
+                filtered = [r for r in recs if r.oda is oda_only]
+            i = 0
+            while i < len(filtered):
+                j = i
+                while (
+                    j + 1 < len(filtered)
+                    and filtered[j + 1].rec == filtered[j].rec + 1
+                    and not (filtered[j + 1].oda and not filtered[j].oda)
+                ):
+                    j += 1
+                first = filtered[i].rec
+                last = filtered[j].rec
+                oda_n = 0
+                while i + oda_n <= j and filtered[i + oda_n].oda:
+                    oda_n += 1
+                chunk.append((sfi & 0x1F) << 3)
+                chunk.append(first & 0xFF)
+                chunk.append(last & 0xFF)
+                chunk.append(oda_n & 0xFF)
+                i = j + 1
+        return bytes(chunk)
+
+    # Collis Amex XP Card 03 keeps natural SFI/rec order (ODA may sit mid-AFL).
+    # Do not reorder ODA-first — that diverges from gold Expresspay AFL.
+    return runs_for(None)
+
+
+def _kernel_id_for_aid(aid: bytes) -> bytes:
+    """EMV CL Entry Point Kernel Identifier (tag 9F2A) from RID."""
+    if len(aid) >= 5 and aid[:5] == bytes.fromhex("A000000004"):
+        return b"\x02"  # Kernel 2 Mastercard
+    if len(aid) >= 5 and aid[:5] == bytes.fromhex("A000000003"):
+        return b"\x03"  # Kernel 3 Visa
+    if len(aid) >= 5 and aid[:5] == bytes.fromhex("A000000025"):
+        return b"\x04"  # Kernel 4 Amex Expresspay
+    if len(aid) >= 5 and aid[:5] == bytes.fromhex("A000000065"):
+        return b"\x05"  # Kernel 5 JCB
+    if len(aid) >= 5 and aid[:5] in (
+        bytes.fromhex("A000000152"),
+        bytes.fromhex("A000000324"),
+    ):
+        return b"\x06"  # Kernel 6 Discover / Diners
+    if len(aid) >= 5 and aid[:5] == bytes.fromhex("A000000333"):
+        return b"\x07"  # Kernel 7 UnionPay QuickPass
+    return b""
+
+
+# Common Amex contactless AIDs seen on EU/FEIG terminals (Collis 010403 often absent).
+_AMEX_PPSE_AIDS = (
+    bytes.fromhex("A00000002501"),
+    bytes.fromhex("A000000025010402"),
+    bytes.fromhex("A000000025010701"),
+    bytes.fromhex("A000000025010403"),
+)
 
 
 def build_ppse(apps: List[AppProfile]) -> bytes:
     entries = bytearray()
     for a in apps:
-        label = a.label or b"APP"
-        prio = a.prio or b"\x01"
-        entry = tlv(0x4F, a.aid) + tlv(0x50, label) + tlv(0x87, prio)
-        entries.extend(tlv(0x61, entry))
+        # DOCS-PURE: PPSE entry uses app label/prio from CardImage (required at parse).
+        # Was: `or b"APP"` / `or b"\x01"` invents for incomplete apps.
+        label = a.label
+        prio = a.prio
+        if not label or not prio:
+            raise ValueError("PPSE needs ApplicationLabel (50) and priority (87)")
+        aids = [a.aid]
+        # Only advertise AIDs we can SELECT (extra PPSE AIDs → 6A82 then abort).
+        # Pin matches long Expresspay AIDs via PPSE directory + ASI.
+        for i, aid in enumerate(aids):
+            entry = tlv(0x4F, aid) + tlv(0x50, label) + tlv(0x87, bytes([prio[0]]))
+            # Omit 9F2A for Amex: FEIG candidate filter aborted with 9F2A=04 present.
+            # MC/Visa keep Kernel ID when not Amex.
+            if not (len(aid) >= 5 and aid[:5] == bytes.fromhex("A000000025")):
+                kid = _kernel_id_for_aid(aid)
+                if kid:
+                    entry += tlv(0x9F2A, kid)
+            entries.extend(tlv(0x61, entry))
     bf0c = tlv(0xBF0C, bytes(entries))
     a5 = tlv(0xA5, bf0c)
     fci = tlv(0x6F, tlv(0x84, b"2PAY.SYS.DDF01") + a5)
@@ -376,8 +681,45 @@ def build_pse_fci(dir_id: bytes, lang: bytes, sfi: bytes) -> bytes:
     return fci + b"\x90\x00"
 
 
-def build_gpo(aip: bytes, afl: bytes) -> bytes:
+def build_gpo(aip: bytes, afl: bytes, *, format1: bool = False) -> bytes:
+    """Build GPO R-APDU.
+
+    format1=True → tag 80 | AIP || AFL (Amex Expresspay Collis XP Card 03).
+    format1=False → tag 77 | 82 AIP | 94 AFL (MC/Visa).
+    """
+    if format1:
+        return tlv(0x80, aip + afl) + b"\x90\x00"
     body = tlv(0x82, aip) + tlv(0x94, afl)
+    return tlv(0x77, body) + b"\x90\x00"
+
+
+def build_dpas_ms_gpo(
+    track2: bytes,
+    *,
+    aip: bytes = b"\x00\x00",
+    psn: int = 0,
+    eff_date: bytes = b"\x12\x01\x01",
+    app_ver: bytes = b"\x00\x01",
+) -> bytes:
+    """Discover/D-PAS MagStripe-mode static GPO template (Format 2).
+
+    Book C-6 Fig 3-10 (no AFL): 57, 5F34, 5F25, 9F08. Live GPO also adds
+    Fig 3-9 mandatory 9F36/9F10/9F27/9F71 via buildDpasGpo. Tag 9F6B is not
+    in C-6 Fig 3-10 / Table 4-4 — do not invent it.
+    """
+    if not track2:
+        raise ValueError("D-PAS MagStripe GPO needs Track2EquivalentData")
+    if len(eff_date) != 3:
+        raise ValueError("ApplicationEffectiveDate must be 3 bytes")
+    if len(app_ver) != 2:
+        raise ValueError("ApplicationVersionNumber must be 2 bytes")
+    body = (
+        tlv(0x82, aip)
+        + tlv(0x57, track2)
+        + tlv(0x5F34, bytes([psn & 0xFF]))
+        + tlv(0x5F25, eff_date)
+        + tlv(0x9F08, app_ver)
+    )
     return tlv(0x77, body) + b"\x90\x00"
 
 
@@ -401,7 +743,7 @@ def build_aid_fci(
         vals.setdefault(0x5F2D, lang)
         vals.setdefault(0x9F12, label)
         vals.setdefault(0x9F11, b"\x01")
-        body = build_from_template(fci_tpl, vals)
+        body = build_from_template(fci_tpl, vals, omit_empty=True)
         if body.startswith(b"\x6F"):
             return body + b"\x90\x00"
         return tlv(0x6F, body) + b"\x90\x00"
@@ -422,6 +764,8 @@ def parse_records(rt: Optional[ET.Element], vals: Dict[int, bytes]) -> List[Reco
     for rec_t in children_named(rt, "RecordTemplate"):
         sfi = int(rec_t.attrib.get("ShortFileIdentifier", "0"), 16)
         recn = int(rec_t.attrib.get("RecordNumber", "0"), 16)
+        oda_raw = (rec_t.attrib.get("OfflineDataAuthentication") or "0").strip()
+        oda = oda_raw not in ("", "0", "00")
         body = build_from_template(rec_t, vals)
         if not body:
             continue
@@ -430,29 +774,72 @@ def parse_records(rt: Optional[ET.Element], vals: Dict[int, bytes]) -> List[Reco
         has_struct = any(local(c.tag) in ("Tag", "Template") for c in rec_t)
         if has_struct and not body.startswith(b"\x70"):
             body = tlv(0x70, body)
-        out.append(Record(sfi, recn, body + b"\x90\x00"))
+        out.append(Record(sfi, recn, body + b"\x90\x00", oda=oda))
     return out
 
 
+def _template_tag(node: ET.Element) -> int:
+    return parse_tag_text(node.attrib.get("TemplateTag", "70"))
+
+
+def _ppse_entry_vals(a: AppProfile) -> Dict[int, bytes]:
+    """Directory Entry (tag 61) values for one app (EMV Book B 4.3.2 / Table 3)."""
+    # DOCS-PURE: no invent APP/01 — parse already requires label/prio.
+    return {
+        0x4F: a.aid,
+        0x50: a.label,
+        0x87: a.prio,
+        0x9F12: a.label,
+    }
+
+
 def parse_ppse_xml(ppse_el: ET.Element, apps: List[AppProfile]) -> bytes:
-    """Build PPSE FCI from XML PPSE templates when present."""
+    """Build PPSE FCI from XML PPSE templates when present.
+
+    EMV Book B 4.3.2: the PPSE FCI (BF0C) carries one Directory Entry (61) per
+    application. The Collis 61 template is used as the prototype and emitted once
+    per app (in the order of ``apps``). If the template has no 61 entry and more
+    than one app exists it cannot expand: raise ValueError so the caller rebuilds
+    via build_ppse.
+    """
     rt = find_child(ppse_el, "RecordTemplates")
     vals: Dict[int, bytes] = {0x84: b"2PAY.SYS.DDF01"}
     if apps:
-        vals[0x4F] = apps[0].aid
-        vals[0x50] = apps[0].label or b"APP"
-        vals[0x87] = apps[0].prio or b"\x01"
-        vals[0x9F12] = apps[0].label or b"APP"
-    # Multi-app: still use first-app values in template tags; directory built from apps if needed
+        vals.update(_ppse_entry_vals(apps[0]))
     if rt is not None:
         ft = find_child(rt, "FCITemplate")
         if ft is not None and any(
             local(c.tag) in ("Template", "InjectedData") for c in ft
         ):
-            body = build_from_template(ft, vals)
+            has_entry = any(
+                local(e.tag) == "Template" and _template_tag(e) == 0x61
+                for e in ft.iter()
+            )
+            if has_entry:
+                entries = [_ppse_entry_vals(a) for a in apps]
+            elif len(apps) > 1:
+                raise ValueError("PPSE FCITemplate has no Directory Entry (61)")
+            else:
+                entries = None
+            body = build_from_template(ft, vals, omit_empty=True, entries=entries)
             fci = body if body.startswith(b"\x6F") else tlv(0x6F, body)
             return fci + b"\x90\x00"
     raise ValueError("PPSE present but no usable FCITemplate")
+
+
+def _pan_from_track2(track2: bytes) -> bytes:
+    """BCD PAN (tag 5A form, right-padded with F) from Track 2 Equivalent Data (57).
+
+    EMV Book 3 Table 36: 57 = PAN, 'D' separator, YYMM, service code, discretionary
+    data. Returns b"" when there is no separator or the PAN part is not all digits.
+    """
+    digits = track2.hex().upper().split("D", 1)
+    if len(digits) != 2 or not digits[0].isdigit():
+        return b""
+    pan_digits = digits[0]
+    if len(pan_digits) % 2:
+        pan_digits += "F"
+    return bytes.fromhex(pan_digits)
 
 
 def parse_one_app(app: ET.Element) -> AppProfile:
@@ -469,14 +856,14 @@ def parse_one_app(app: ET.Element) -> AppProfile:
             "PersistentData",
             "TransientData",
         ):
-            named.update(collect_named_hex_deep(c))
+            _merge_named_hex(named, collect_named_hex_deep(c))
         if name in ("PersistentData", "TransientData"):
             for sub in c:
-                named.update(collect_named_hex_deep(sub))
+                _merge_named_hex(named, collect_named_hex_deep(sub))
 
     for c in app.iter():
         if local(c.tag).endswith("ApplicationData"):
-            named.update(collect_named_hex_deep(c))
+            _merge_named_hex(named, collect_named_hex_deep(c))
 
     vals = values_from_names(named)
     keys_el = find_child(app, "Keys")
@@ -489,29 +876,162 @@ def parse_one_app(app: ET.Element) -> AppProfile:
         if len(cand) == 16:
             mk_idn = cand
 
-    aip = vals.get(0x82) or named.get("AIP", b"")
+    aip, aip_oda = parse_aip_list(app, named)
+    # Prefer AIPList (qVSDC NonODA/ODA) over contact PersistentData AIP (often
+    # 7C00) — Book C-3 contactless AIP must not be clobbered by contact bits.
+    aip = aip or vals.get(0x82) or named.get("AIP", b"")
     if not aip:
         raise ValueError(f"AID={aid.hex().upper()}: missing AIP (will not invent)")
 
-    label = vals.get(0x50) or named.get("ApplicationLabel") or b"APP"
-    prio = vals.get(0x87) or named.get("ApplicationPriorityIndicator") or b"\x01"
-    lang = vals.get(0x5F2D) or named.get("LanguagePreference") or b"en"
+    # DOCS-PURE: FCI 50/87/5F2D from CardImage only (no invent APP/01/en).
+    # Was: `or b"APP"` / `or b"\x01"` / `or b"en"` so incomplete Collis FCI
+    # still built. Useful for kits omitting label/prio/lang; Book 3 FCI is
+    # personalized — missing → refuse pack.
+    label = vals.get(0x50) or named.get("ApplicationLabel") or b""
+    prio = vals.get(0x87) or named.get("ApplicationPriorityIndicator") or b""
+    lang = vals.get(0x5F2D) or named.get("LanguagePreference") or b""
+    if not label:
+        raise ValueError(f"AID={aid.hex().upper()}: missing ApplicationLabel (50)")
+    if not prio:
+        raise ValueError(
+            f"AID={aid.hex().upper()}: missing ApplicationPriorityIndicator (87)"
+        )
+    if not lang:
+        raise ValueError(
+            f"AID={aid.hex().upper()}: missing LanguagePreference (5F2D)"
+        )
+
+    # Ensure PDOL reaches FCI template builder when present
+    pdol = vals.get(0x9F38) or named.get("PDOL", b"")
+    if pdol:
+        vals[0x9F38] = pdol
 
     rt = find_child(app, "RecordTemplates")
     records = parse_records(rt, vals)
     if len(records) > MAX_APP_REC:
         raise ValueError(f"app records {len(records)} > {MAX_APP_REC}")
 
-    afl = parse_afl_from_app(app)
-    if not afl:
-        afl = afl_from_records(records)
+    # Prefer Collis TPO / named AFL over app-level <AFL> (DPAS app AFL often
+    # includes MagStripe SFI1 → duplicate tag 57 vs TPO EMV AFL; Book C-6).
+    # DOCS-PURE: do not invent AFL from RecordTemplates when CardImage omits AFL.
+    afl = named.get("AFL", b"") or vals.get(0x94) or parse_afl_from_app(app) or b""
     if not afl:
         raise ValueError(
-            f"AID={aid.hex().upper()}: missing AFL and no records to derive AFL"
+            f"AID={aid.hex().upper()}: missing AFL (will not invent from records)"
         )
+    afl_oda = parse_afl_list_oda(app)
+
+    track2_early = vals.get(0x57) or named.get("Track2EquivalentData", b"")
 
     aid_fci = build_aid_fci(app, aid, vals, label, prio, lang)
-    gpo = build_gpo(aip, afl)
+    app_type = (app.attrib.get("Type") or "").upper()
+    is_amex = (
+        "EXPRESSPAY" in app_type
+        or "AMEXAPPLICATIONDATA" in "".join(local(c.tag).upper() for c in app)
+        or (len(aid) >= 5 and aid[:5] == bytes.fromhex("A000000025"))
+    )
+    # Kernel 6 Discover/Diners MagStripe-mode GPO (Track2 in GPO). JCB RID
+    # A000000065 is Kernel 5 — EMV-mode Format-2 GPO + GEN AC, not DPAS MSD.
+    is_dpas = len(aid) >= 5 and aid[:5] in (
+        bytes.fromhex("A000000152"),
+        bytes.fromhex("A000000324"),
+    )
+    is_visa = (
+        "VCPS" in app_type
+        or "QVSDC" in app_type
+        or "VISAPPLICATIONDATA" in "".join(local(c.tag).upper() for c in app)
+        or (len(aid) >= 5 and aid[:5] == bytes.fromhex("A000000003"))
+    )
+    is_unionpay = len(aid) >= 5 and aid[:5] == bytes.fromhex("A000000333")
+    # AIP (incl. Amex CDA / EMV-mode bits) is passed through untouched
+    # (EMV Book 3 Table 41 / Expresspay CardImage). No FEIG-specific rewrite —
+    # terminal CAM/CDA edges are resolved after device testing (resign / image).
+    # Amex Expresspay gold scripts use GPO Format 1 (tag 80), not 77.
+    # D-PAS MagStripe mode (C-6): Collis AIP 0000 / MS AFL — Track2 in GPO.
+    # EMV-mode Discover (AIP≠0000 + multi-entry AFL) uses Format-2 82|94 like
+    # other EMV kernels; do not force MagStripe GPO just because Track2 exists.
+    dpas_magstripe = (
+        is_dpas
+        and track2_early
+        and (len(aip) >= 2 and aip[0] == 0x00 and aip[1] == 0x00)
+    )
+    if dpas_magstripe:
+        aip = aip if len(aip) >= 2 else b"\x00\x00"
+        psn_early = (vals.get(0x5F34) or b"\x00")[0]
+        # DOCS-PURE: 5F25/9F08 from CardImage only (C-6 Fig 3-10).
+        # Was: `or b"\x12\x01\x01"` / `or b"\x00\x01"` and coerce wrong lengths
+        # to those defaults so MagStripe static GPO always built on incomplete
+        # Collis DPAS MS images.
+        eff = vals.get(0x5F25) or named.get("ApplicationEffectiveDate") or b""
+        aver = vals.get(0x9F08) or named.get("ApplicationVersionNumber") or b""
+        # if len(eff) != 3:
+        #     eff = b"\x12\x01\x01"
+        # if len(aver) != 2:
+        #     aver = b"\x00\x01"
+        if len(eff) != 3:
+            raise ValueError(
+                "D-PAS MagStripe needs ApplicationEffectiveDate (5F25, 3 B)"
+            )
+        if len(aver) != 2:
+            raise ValueError(
+                "D-PAS MagStripe needs ApplicationVersionNumber (9F08, 2 B)"
+            )
+        gpo = build_dpas_ms_gpo(
+            track2_early, aip=aip, psn=psn_early, eff_date=eff, app_ver=aver
+        )
+    elif is_visa or is_unionpay:
+        # Static GPO: AIP + NonODA AFL from image (oda count byte == 0).
+        # DOCS-PURE: no invent AIP 0020 / AFL 08030300.
+        # Was: aip_online = aip if len>=2 else b"\x00\x20"; if no NonODA rows,
+        # afl_online = afl[:4] or b"\x08\x03\x03\x00".
+        if len(aip) < 2:
+            raise ValueError("qVSDC/UP GPO needs AIP from CardImage")
+        aip_online = aip
+        afl_online = b""
+        for i in range(0, len(afl) - 3, 4):
+            if afl[i + 3] == 0:
+                afl_online += afl[i : i + 4]
+        # if not afl_online:
+        #     afl_online = afl[:4] if len(afl) >= 4 else b"\x08\x03\x03\x00"
+        if not afl_online and not is_unionpay:
+            raise ValueError(
+                "qVSDC NonODA GPO needs NonODA AFL rows in CardImage"
+            )
+        # DOCS-PURE: disabled AFL prefer/invent-from-records (not Book C-3).
+        # Was: when Track2 present, drop AFL rows that only restate 57 and prefer
+        # short 5F28/9F07 records; else invent AFL from smallest AUC/country
+        # record. Useful for Pin Gen2 UNKNOWN_TECH with fat Collis AFLs.
+        # def _has_auc_country(blob: bytes) -> bool:
+        #     return record_has_tlv_tag(blob, 0x5F28) or record_has_tlv_tag(
+        #         blob, 0x9F07
+        #     )
+        # if track2_early and records:
+        #     prefer = b""
+        #     ... (prefer filter + invent best AUC record) ...
+        aip = aip_online
+        afl = afl_online
+        gpo = build_gpo(aip, afl, format1=False)
+    else:
+        # Amex Format-1: drop AFL rows whose SFI/rec are not in the image
+        # (L3 AFL pasted onto Kind-A records → READ 6A83 → Try Another Interface).
+        if is_amex and records:
+            have = {(r.sfi, r.rec) for r in records}
+            kept = b""
+            for i in range(0, len(afl) - 3, 4):
+                sfi = afl[i] >> 3
+                st, en = afl[i + 1], afl[i + 2]
+                if all((sfi, rec) in have for rec in range(st, en + 1)):
+                    kept += afl[i : i + 4]
+            if kept:
+                afl = kept
+            else:
+                # DOCS-PURE: do not invent AFL from records when image AFL empty.
+                # Was: afl = afl_from_records(records) so Amex GPO still had AFL.
+                # raise rather than synthesize.
+                raise ValueError(
+                    "Amex AFL entries must reference records present in CardImage"
+                )
+        gpo = build_gpo(aip, afl, format1=is_amex)
 
     for name, blob, lim in (
         ("FCI", aid_fci, MAX_FCI),
@@ -526,6 +1046,10 @@ def parse_one_app(app: ET.Element) -> AppProfile:
             )
 
     pan = vals.get(0x5A, b"")
+    if not pan:
+        # EMV Book 3 Annex A / Book B: Track 2 Equivalent Data (57) =
+        # PAN 'D' expiry... ; derive the BCD PAN (5A, F-padded) for the profile.
+        pan = _pan_from_track2(track2_early)
     if len(pan) > MAX_PAN:
         raise ValueError(f"PAN len {len(pan)} > {MAX_PAN} (will not truncate)")
     psn_b = vals.get(0x5F34, b"\x00")
@@ -546,6 +1070,28 @@ def parse_one_app(app: ET.Element) -> AppProfile:
     pin_try_b = named.get("PINTryCounter", b"\x03")
     pin_try = pin_try_b[0] if pin_try_b else 3
 
+    track2 = vals.get(0x57) or named.get("Track2EquivalentData", b"")
+    if len(track2) > MAX_TRACK2:
+        raise ValueError(f"Track2 len {len(track2)} > {MAX_TRACK2}")
+    if len(pdol) > MAX_PDOL:
+        raise ValueError(f"PDOL len {len(pdol)} > {MAX_PDOL}")
+    cardholder = vals.get(0x5F20) or named.get("CardHolderName") or named.get(
+        "CardholderName", b""
+    )
+    if len(cardholder) > MAX_NAME:
+        cardholder = cardholder[:MAX_NAME]
+    ctq = vals.get(0x9F6C) or named.get("CardTransactionQualifiers", b"")
+    ffi = vals.get(0x9F6E) or named.get("FormFactorIndicator", b"")
+    # FFI (9F6E) comes from the image only; absent -> stays empty (no 20700000
+    # injection for Visa).
+    card_auth = named.get("CardAuthenticationRelatedData", b"")
+    if len(card_auth) > MAX_CARD_AUTH:
+        card_auth = card_auth[:MAX_CARD_AUTH]
+    cvn_b = named.get("CryptogramVersionNumber", b"")
+    cvn = cvn_b[0] if cvn_b else 0
+    dki_b = named.get("DerivationKeyIndex", b"")
+    dki = dki_b[0] if dki_b else 0
+
     flags = 0
     if len(imk) == 16:
         flags |= FLAG_HAS_IMK | FLAG_HAS_LIVE_AC
@@ -559,12 +1105,39 @@ def parse_one_app(app: ET.Element) -> AppProfile:
     if crm in (b"\x01", b"01") or crm.upper() == b"OSHCHAD":
         flags |= FLAG_CRM_OSHCHAD
 
-    # AIP byte1 (EMV Book 3): b7=0x40 DDA, b1=0x01 CDA - need ICC key material
-    aip0 = aip[0] if aip else 0
-    if (aip0 & 0x41) and not (flags & FLAG_HAS_ICC):
+    # DOCS-PURE: CE_FLAG_FORCE_AAC no longer set from CardImage (kit demo flag,
+    # not EMVCo CRM). Was: Collis <Blocked>/<ForceAac>/FORCE_AAC filename → flag
+    # so engine forced CID=AAC. Useful for decline demos without host; runtime
+    # already ignores the flag — stop plumbing it so images are docs-only.
+    # app_xml = ET.tostring(app, encoding="utf-8", method="xml") or b""
+    # if (b"FORCE_AAC" in app_xml or ...): flags |= FLAG_FORCE_AAC
+    # for el in app.iter(): Blocked / forceaac → FLAG_FORCE_AAC
+
+    if is_visa or is_unionpay:
+        flags |= FLAG_QVSDC
+        # qVSDC / QuickPass: crypto in GPO, no GEN AC (Book C-3 / C-7).
+
+    # Discover/D-PAS: stash Card Processing Requirements (9F71) in ffi[0:2]
+    # for live GPO (C-6 mandatory). FormFactorIndicator unused on MSD path.
+    if is_dpas:
+        cpr = named.get("CPR") or named.get("CardProcessingRequirements") or b""
+        if len(cpr) >= 2:
+            ffi = cpr[:2] + (ffi[2:4] if len(ffi) > 2 else b"")
+        # DOCS-PURE: no invent CPR 007F when Collis omits <CPR/>.
+        # Was: elif len(ffi) < 2: ffi = b"\x00\x7F" so live K6 GPO always had
+        # 9F71. Useful for incomplete dumps; Fig 3-9 requires card CPR — engine
+        # refuses when ffi is empty/zero.
+        # elif len(ffi) < 2:
+        #     ffi = b"\x00\x7F"
+
+    # AIP DDA/CDA bits are passed through from the image (EMV Book 3 Table 41);
+    # no ICC-key gate here: INTERNAL AUTHENTICATE / CDA GEN AC fail on the device
+    # when keys are absent.
+    if (flags & FLAG_QVSDC) and aip_oda and (aip_oda[0] & 0x20) and not (
+        flags & FLAG_HAS_ICC
+    ):
         raise ValueError(
-            f"AID={aid.hex().upper()}: AIP={aip.hex().upper()} needs DDA/CDA "
-            f"but usable IccPublicModulus/IccPrivateKey missing"
+            f"AID={aid.hex().upper()}: qVSDC ODA AIP needs ICC key for fDDA"
         )
 
     return AppProfile(
@@ -589,6 +1162,16 @@ def parse_one_app(app: ET.Element) -> AppProfile:
         icc_n=icc_n,
         icc_d=icc_d,
         icc_e=icc_e,
+        track2=track2,
+        pdol=pdol,
+        cardholder=cardholder,
+        ctq=ctq[:2] if ctq else b"",
+        ffi=ffi[:4] if ffi else b"",
+        cvn=cvn,
+        dki=dki,
+        aip_oda=aip_oda[:2] if aip_oda else b"",
+        afl_oda=afl_oda,
+        card_auth=card_auth,
     )
 
 
@@ -659,6 +1242,19 @@ def pack_profile(p: Profile) -> bytes:
             buf.append(0)
             buf.append(0)
             buf.append(0)
+        # v7 Visa qVSDC extras (MC apps write empty lengths)
+        _u8_blob(buf, a.track2, "Track2")
+        _u8_blob(buf, a.pdol, "PDOL")
+        _u8_blob(buf, a.cardholder, "Cardholder")
+        ctq = a.ctq[:2].ljust(2, b"\x00") if a.ctq else bytes(2)
+        ffi = a.ffi[:4].ljust(4, b"\x00") if a.ffi else bytes(4)
+        buf.extend(ctq)
+        buf.extend(ffi)
+        buf.append(a.cvn & 0xFF)
+        buf.append(a.dki & 0xFF)
+        _u8_blob(buf, a.aip_oda[:2] if a.aip_oda else b"", "AIP_ODA")
+        _u8_blob(buf, a.afl_oda, "AFL_ODA")
+        _u8_blob(buf, a.card_auth, "CardAuth")
 
     if total_rec > MAX_RECORDS_TOTAL:
         raise ValueError(f"total records {total_rec} > {MAX_RECORDS_TOTAL}")
@@ -679,6 +1275,8 @@ def parse_cardimage(path: Path) -> Profile:
 
     app_els = children_named(root, "Application")
     if not app_els:
+        # Book B: Kind-A CTLS needs ≥1 ADF. Empty PPSE directory is REFUSE
+        # (ledger S5) — not a supported pack/smoke path.
         raise ValueError("no Application (magstripe-only or empty CardImage)")
     if len(app_els) > MAX_APPS:
         raise ValueError(f"apps {len(app_els)} > {MAX_APPS} (will not drop extras)")
@@ -686,7 +1284,10 @@ def parse_cardimage(path: Path) -> Profile:
     apps: List[AppProfile] = [parse_one_app(el) for el in app_els]
 
     def prio_key(a: AppProfile) -> int:
-        return a.prio[0] if a.prio else 0xFF
+        # EMV Book B 4.3.2 (tag 87): 0 = no priority assigned -> sorts last;
+        # otherwise 1 (highest) .. ascending.
+        p = a.prio[0] if a.prio else 0
+        return p if p else 0x100
 
     apps.sort(key=prio_key)
 
@@ -706,13 +1307,16 @@ def parse_cardimage(path: Path) -> Profile:
         }
         if apps:
             pse_vals[0x4F] = apps[0].aid
-            pse_vals[0x50] = apps[0].label or b"APP"
-            pse_vals[0x87] = apps[0].prio or b"\x01"
-            pse_vals[0x9F12] = apps[0].label or b"APP"
+            # DOCS-PURE: no invent APP/01 into PSE when app label/prio missing.
+            if apps[0].label:
+                pse_vals[0x50] = apps[0].label
+                pse_vals[0x9F12] = apps[0].label
+            if apps[0].prio:
+                pse_vals[0x87] = apps[0].prio
         if pse_rt is not None:
             ft = find_child(pse_rt, "FCITemplate")
             if ft is not None and any(local(c.tag) == "Template" for c in ft):
-                body = build_from_template(ft, pse_vals)
+                body = build_from_template(ft, pse_vals, omit_empty=True)
                 pse_fci = (
                     body if body.startswith(b"\x6F") else tlv(0x6F, body)
                 ) + b"\x90\x00"
@@ -726,7 +1330,33 @@ def parse_cardimage(path: Path) -> Profile:
 
     ppse_source = "derived"
     ppse_el = find_child(root, "PPSE")
-    if ppse_el is not None:
+
+    def _rid(a: AppProfile) -> bytes:
+        return a.aid[:5] if len(a.aid) >= 5 else b""
+
+    has_amex = any(_rid(a) == bytes.fromhex("A000000025") for a in apps)
+    has_jcb = any(_rid(a) == bytes.fromhex("A000000065") for a in apps)
+    has_discover = any(
+        _rid(a) in (bytes.fromhex("A000000152"), bytes.fromhex("A000000324"))
+        for a in apps
+    )
+    has_unionpay = any(_rid(a) == bytes.fromhex("A000000333") for a in apps)
+    # K4–K7: prefer derived PPSE. Amex XML often injects empty 9F38/5F2D (FEIG
+    # Kernel 4 aborts); Discover Collis PPSE sometimes ships wrong 9F2A=03;
+    # JCB/UP XML PPSE omit Kernel ID — Entry Point needs RID→kernel via 9F2A
+    # (Amex still omits 9F2A inside build_ppse for FEIG candidate filter).
+    if has_amex or has_jcb or has_discover or has_unionpay:
+        ppse = build_ppse(apps)
+        if has_amex:
+            ppse_source = "derived-amex"
+        elif has_jcb:
+            ppse_source = "derived-jcb"
+        elif has_discover:
+            ppse_source = "derived-discover"
+        else:
+            ppse_source = "derived-unionpay"
+        flags |= FLAG_PPSE_DERIVED
+    elif ppse_el is not None:
         try:
             ppse = parse_ppse_xml(ppse_el, apps)
             ppse_source = "xml"

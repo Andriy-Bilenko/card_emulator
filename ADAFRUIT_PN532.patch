@@ -1,41 +1,68 @@
+# Adafruit_PN532 lab patch (vs stock 1.3.4)
 #
-# Copyright (c) 2026 Andrii Bilenko <bilenko.a.uni@gmail.com>.
-# All rights reserved.
-#
-
+# From the library directory:
 #   cd ~/Arduino/libraries/Adafruit_PN532
-#   git apply /path/to/card_emulator/ADAFRUIT_PN532_PATCH.patch
-# BY ME TODO: clean up the patch
+#   git apply /path/to/card_emulator/ADAFRUIT_PN532.patch
 #
 --- a/Adafruit_PN532.h
 +++ b/Adafruit_PN532.h
-@@ -169,9 +169,11 @@
+@@ -154,11 +154,13 @@
+   // Generic PN532 functions
+   bool SAMConfig(void);
+   uint32_t getFirmwareVersion(void);
+-  bool sendCommandCheckAck(uint8_t *cmd, uint8_t cmdlen,
++  bool sendCommandCheckAck(uint8_t *cmd, uint16_t cmdlen,
+                            uint16_t timeout = 100);
+   bool writeGPIO(uint8_t pinstate);
+   uint8_t readGPIO(void);
+   bool setPassiveActivationRetries(uint8_t maxRetries);
++  /* Flags bit5=fISO14443-4_PICC; clear it for software ISO-DEP. */
++  bool setParameters(uint8_t flags);
+ 
+   // ISO14443A functions
+   bool readPassiveTargetID(
+@@ -169,9 +171,21 @@
    bool inDataExchange(uint8_t *send, uint8_t sendLength, uint8_t *response,
                        uint8_t *responseLength);
    bool inListPassiveTarget();
 -  uint8_t AsTarget();
 -  uint8_t getDataTarget(uint8_t *cmd, uint8_t *cmdlen);
+-  uint8_t setDataTarget(uint8_t *cmd, uint8_t cmdlen);
 +  uint8_t AsTarget(uint16_t timeout = 30000);
 +  uint8_t getDataTarget(uint8_t *cmd, uint8_t *cmdlen, uint16_t timeout = 8000);
-   uint8_t setDataTarget(uint8_t *cmd, uint8_t cmdlen);
-+  // Drain host<->PN532 frames after sendCommandCheckAck (e.g. SetParameters)
-+  void readdata(uint8_t *buff, uint8_t n);
++  /* cmd[0]=0x8E (TgSetData), cmdlen = 1 + DataOut (DataOut ≤262). */
++  uint8_t setDataTarget(uint8_t *cmd, uint16_t cmdlen);
++  /* Raw target frames for software ISO-DEP (InCommand / TgResponse ≤262). */
++  bool tgGetInitiatorCommand(uint8_t *buf, uint16_t *len, uint16_t timeout = 5000);
++  bool tgResponseToInitiator(const uint8_t *buf, uint16_t len);
++  /* Pop InitiatorCommand buffered by AsTarget (RATS or first I-block). */
++  bool tgPopPending(uint8_t *buf, uint16_t *len);
++  /* Last raw-target error: 0=ok 1=ack/timeout 2=bad frame 3=bad rsp
++   * 4=PN532 status 5=empty. Status byte via tgLastStatus(). */
++  uint8_t tgLastErr() const { return _tgLastErr; }
++  uint8_t tgLastStatus() const { return _tgLastStatus; }
++  // Drain host←PN532 frames after sendCommandCheckAck (e.g. SetParameters).
++  void readdata(uint8_t *buff, uint16_t n);
  
    // Mifare Classic functions
    bool mifareclassic_IsFirstBlock(uint32_t uiBlock);
-@@ -205,9 +207,10 @@
+@@ -205,10 +219,13 @@
    int8_t _uidLen;      // uid len
    int8_t _key[6];      // Mifare Classic key
    int8_t _inListedTag; // Tg number of inlisted tag.
 -
-+  // First C-APDU if present in TgInitAsTarget (skip RATS 0xE0)
++  // First C-APDU if present in TgInitAsTarget (skip RATS 0xE0).
 +  uint8_t _tgPendingLen = 0;
 +  uint8_t _tgPending[250];
++  uint8_t _tgLastErr = 0;
++  uint8_t _tgLastStatus = 0;
    // Low level communication functions that handle both SPI and I2C.
 -  void readdata(uint8_t *buff, uint8_t n);
-   void writecommand(uint8_t *cmd, uint8_t cmdlen);
+-  void writecommand(uint8_t *cmd, uint8_t cmdlen);
++  void writecommand(uint8_t *cmd, uint16_t cmdlen);
    bool isready();
    bool waitready(uint16_t timeout);
+   bool readack();
 --- a/Adafruit_PN532.cpp
 +++ b/Adafruit_PN532.cpp
 @@ -75,7 +75,9 @@
@@ -44,22 +71,52 @@
  
 -#define PN532_PACKBUFFSIZ 64                ///< Packet buffer size in bytes
 +// EMV READ RECORD can be ~170B+SW. 255 is max for uint8_t readdata length.
-+// (Earlier "255 desync" was confused with the sizeof->0 bug + missing T=CL.)
-+#define PN532_PACKBUFFSIZ 255               ///< Packet buffer size in bytes
++// (Earlier "255 desync" was confused with the sizeof→0 bug + missing T=CL.)
++#define PN532_PACKBUFFSIZ 300               ///< Packet buffer (raw ISO-DEP frames)
  byte pn532_packetbuffer[PN532_PACKBUFFSIZ]; ///< Packet buffer used in various
                                              ///< transactions
  
-@@ -624,6 +626,9 @@
+@@ -320,7 +322,7 @@
+ */
+ /**************************************************************************/
+ // default timeout of one second
+-bool Adafruit_PN532::sendCommandCheckAck(uint8_t *cmd, uint8_t cmdlen,
++bool Adafruit_PN532::sendCommandCheckAck(uint8_t *cmd, uint16_t cmdlen,
+                                          uint16_t timeout) {
+ 
+   // I2C works without using IRQ pin by polling for RDY byte
+@@ -510,6 +512,20 @@
+ 
+ /**************************************************************************/
+ /*!
++    @brief  SetParameters (0x12). Clear bit5 to disable HW ISO14443-4 PICC.
++*/
++/**************************************************************************/
++bool Adafruit_PN532::setParameters(uint8_t flags) {
++  pn532_packetbuffer[0] = PN532_COMMAND_SETPARAMETERS;
++  pn532_packetbuffer[1] = flags;
++  if (!sendCommandCheckAck(pn532_packetbuffer, 2))
++    return false;
++  readdata(pn532_packetbuffer, 9);
++  return (pn532_packetbuffer[6] == 0x13);
++}
++
++/**************************************************************************/
++/*!
+     Sets the MxRtyPassiveActivation byte of the RFConfiguration register
+ 
+     @param  maxRetries    0xFF to wait forever, 0x00..0xFE to timeout
+@@ -624,6 +640,9 @@
    if (pn532_packetbuffer[7] != 1)
      return 0;
  
-+  // Required for inDataExchange() after readPassiveTargetID()
++  // Required for inDataExchange() after readPassiveTargetID().
 +  _inListedTag = pn532_packetbuffer[8];
 +
    uint16_t sens_res = pn532_packetbuffer[9];
    sens_res <<= 8;
    sens_res |= pn532_packetbuffer[10];
-@@ -650,6 +655,10 @@
+@@ -650,6 +669,10 @@
    PN532DEBUGPRINT.println();
  #endif
  
@@ -70,7 +127,7 @@
    return 1;
  }
  
-@@ -671,31 +680,38 @@
+@@ -671,31 +694,38 @@
  #ifdef PN532DEBUG
      PN532DEBUGPRINT.println(F("APDU length too long for packet buffer"));
  #endif
@@ -113,7 +170,7 @@
  
    if (pn532_packetbuffer[0] == 0 && pn532_packetbuffer[1] == 0 &&
        pn532_packetbuffer[2] == 0xff) {
-@@ -703,39 +719,59 @@
+@@ -703,39 +733,59 @@
      if (pn532_packetbuffer[4] != (uint8_t)(~length + 1)) {
  #ifdef PN532DEBUG
        PN532DEBUGPRINT.println(F("Length check invalid"));
@@ -180,7 +237,48 @@
      return false;
    }
  }
-@@ -1635,14 +1671,17 @@
+@@ -1599,30 +1649,25 @@
+     @param  n         Number of bytes to be read
+ */
+ /**************************************************************************/
+-void Adafruit_PN532::readdata(uint8_t *buff, uint8_t n) {
++void Adafruit_PN532::readdata(uint8_t *buff, uint16_t n) {
+   if (spi_dev) {
+-    // SPI read
+     uint8_t cmd = PN532_SPI_DATAREAD;
+     spi_dev->write_then_read(&cmd, 1, buff, n);
+   } else if (i2c_dev) {
+-    // I2C read
+-    uint8_t rbuff[n + 1]; // +1 for leading RDY byte
+-    i2c_dev->read(rbuff, n + 1);
+-    for (uint8_t i = 0; i < n; i++) {
++    uint8_t rbuff[301];
++    uint16_t rn = n + 1;
++    if (rn > sizeof(rbuff))
++      rn = sizeof(rbuff);
++    i2c_dev->read(rbuff, rn);
++    uint16_t copy = (uint16_t)(rn - 1);
++    if (copy > n)
++      copy = n;
++    for (uint16_t i = 0; i < copy; i++) {
+       buff[i] = rbuff[i + 1];
+     }
+   } else if (ser_dev) {
+-    // Serial read
+     ser_dev->readBytes(buff, n);
+   }
+-#ifdef PN532DEBUG
+-  PN532DEBUGPRINT.print(F("Reading: "));
+-  for (uint8_t i = 0; i < n; i++) {
+-    PN532DEBUGPRINT.print(F(" 0x"));
+-    PN532DEBUGPRINT.print(buff[i], HEX);
+-  }
+-  PN532DEBUGPRINT.println();
+-#endif
+ }
+ 
+ /**************************************************************************/
+@@ -1635,14 +1680,15 @@
               -setDataTarget
  */
  /**************************************************************************/
@@ -195,24 +293,15 @@
 -      0x60,             // SEL_RES
 +      // 0x00 = allow passive DEP/PICC (0x05 PICC-only missed some POS stacks)
 +      0x00,
-+      // PN532 AsTarget is 4-byte UID only (plastic is 7-byte).
-+      // ATQA must advertise single-size UID (0x4400 broke SELECT on fail3).
-+      0x04, 0x00,       // SENS_RES / ATQA (common Type A / 4-byte UID)
-+      0xA2, 0x3D, 0x05, // NFCID1t (UID bytes 1..3 of plastic -> 08A23D05)
++      0x04, 0x00,       // SENS_RES / ATQA (common Type A)
++      0xA2, 0x3D, 0x05, // NFCID1t
 +      0x20,             // SEL_RES / SAK: ISO14443-4 compliant
        0x01, 0xfe, // NFCID2T MUST START WITH 01fe - FELICA PARAMS - POL_RES
        0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xc0,
        0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, // PAD
-@@ -1652,16 +1691,43 @@
--      0xaa, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44,
--      0x33, 0x22, 0x11, 0x01, 0x00, // NFCID3t MAX 47 BYTES ATR_RES
--      0x0d, 0x52, 0x46, 0x49, 0x44, 0x49, 0x4f,
--      0x74, 0x20, 0x50, 0x4e, 0x35, 0x33, 0x32 // HISTORICAL BYTES
-+      0xaa, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44,
-+      0x33, 0x22, 0x11, // NFCID3t (10)
-+      0x01, 0x00,       // LEN Gt=1, Gt
-+      // Hist closest to plastic ATS tail 00 00 00 (T0/TA/TB/TC still PN532)
-+      0x03, 0x00, 0x00, 0x00
+@@ -1652,14 +1698,148 @@
+       0x0d, 0x52, 0x46, 0x49, 0x44, 0x49, 0x4f,
+       0x74, 0x20, 0x50, 0x4e, 0x35, 0x33, 0x32 // HISTORICAL BYTES
    };
 -  if (!sendCommandCheckAck(target, sizeof(target)))
 +  // Default 30s; card_emulator uses short timeouts so MODE flips can land.
@@ -221,7 +310,7 @@
  
 -  // read data packet
 -  readdata(pn532_packetbuffer, 8);
-+  // TgInitAsTarget response: D5 8D Mode [InitiatorCommand...]
++  // TgInitAsTarget response: D5 8D Mode [InitiatorCommand…]
 +  _tgPendingLen = 0;
 +  memset(pn532_packetbuffer, 0, PN532_PACKBUFFSIZ);
 +  readdata(pn532_packetbuffer, PN532_PACKBUFFSIZ);
@@ -236,27 +325,135 @@
 +      pn532_packetbuffer[6] != 0x8D)
 +    return false;
 +
-+  // PICC: InitiatorCommand is usually RATS (E0 ...) - already answered with ATS.
-+  // Some stacks put the first C-APDU here; buffer only APDU-shaped payloads.
++  // Buffer InitiatorCommand (RATS when HW PICC ISO-DEP off, or first I-block).
 +  if (length > 3) {
 +    uint8_t initLen = (uint8_t)(length - 3);
 +    if (initLen > sizeof(_tgPending))
 +      initLen = sizeof(_tgPending);
-+    const uint8_t *ic = &pn532_packetbuffer[8];
-+    bool rats = (initLen >= 1 && ic[0] == 0xE0);
-+    bool apdu = (initLen >= 4 && (ic[0] == 0x00 || ic[0] == 0x80) &&
-+                 (ic[1] == 0xA4 || ic[1] == 0xA8 || ic[1] == 0xB2 ||
-+                  ic[1] == 0xAE || ic[1] == 0xCA));
-+    if (apdu && !rats) {
-+      memcpy(_tgPending, ic, initLen);
-+      _tgPendingLen = initLen;
-+    }
++    memcpy(_tgPending, &pn532_packetbuffer[8], initLen);
++    _tgPendingLen = initLen;
++  }
++  return true;
++}
++
++bool Adafruit_PN532::tgPopPending(uint8_t *buf, uint16_t *len) {
++  if (_tgPendingLen == 0 || !buf || !len)
++    return false;
++  uint16_t n = _tgPendingLen;
++  if (n > *len)
++    n = *len;
++  memcpy(buf, _tgPending, n);
++  *len = n;
++  _tgPendingLen = 0;
++  return n > 0;
++}
++
++/**************************************************************************/
++/*!
++    @brief  TgGetInitiatorCommand — raw frame from PCD (software ISO-DEP).
++*/
++/**************************************************************************/
++bool Adafruit_PN532::tgGetInitiatorCommand(uint8_t *buf, uint16_t *len,
++                                           uint16_t timeout) {
++  _tgLastErr = 0;
++  _tgLastStatus = 0;
++  if (!buf || !len || *len == 0) {
++    _tgLastErr = 2;
++    return false;
++  }
++
++  pn532_packetbuffer[0] = PN532_COMMAND_TGGETINITIATORCOMMAND;
++  if (!sendCommandCheckAck(pn532_packetbuffer, 1, timeout)) {
++    _tgLastErr = 1; /* ACK / ready timeout */
++    return false;
++  }
++
++  memset(pn532_packetbuffer, 0, PN532_PACKBUFFSIZ);
++  readdata(pn532_packetbuffer, PN532_PACKBUFFSIZ);
++
++  if (pn532_packetbuffer[0] != 0 || pn532_packetbuffer[1] != 0 ||
++      pn532_packetbuffer[2] != 0xff) {
++    _tgLastErr = 2;
++    return false;
++  }
++
++  uint16_t dataOff;
++  uint16_t bodyLen; /* TFI + PD0.. */
++  if (pn532_packetbuffer[3] == 0xff && pn532_packetbuffer[4] == 0xff) {
++    bodyLen = ((uint16_t)pn532_packetbuffer[5] << 8) | pn532_packetbuffer[6];
++    dataOff = 8; /* D5 at 8 after LENM LENL LCS */
++  } else {
++    bodyLen = pn532_packetbuffer[3];
++    dataOff = 5; /* D5 at 5 */
++  }
++
++  if (pn532_packetbuffer[dataOff] != PN532_PN532TOHOST ||
++      pn532_packetbuffer[dataOff + 1] != 0x89) {
++    _tgLastErr = 3;
++    return false;
++  }
++  uint8_t status = pn532_packetbuffer[dataOff + 2];
++  _tgLastStatus = status;
++  if ((status & 0x3F) != 0x00) {
++    _tgLastErr = 4; /* PN532 status: 0x29 released, etc. */
++    return false;
++  }
++
++  /* body = D5 89 Status InCommand[] → InCommand len = bodyLen - 3 */
++  if (bodyLen < 3) {
++    _tgLastErr = 5;
++    return false;
++  }
++  uint16_t inLen = (uint16_t)(bodyLen - 3);
++  if (inLen == 0) {
++    _tgLastErr = 5;
++    *len = 0;
++    return false;
++  }
++  if (inLen > *len)
++    inLen = *len;
++  memcpy(buf, &pn532_packetbuffer[dataOff + 3], inLen);
++  *len = inLen;
++  return true;
++}
++
++/**************************************************************************/
++/*!
++    @brief  TgResponseToInitiator — raw frame to PCD (software ISO-DEP).
++*/
++/**************************************************************************/
++bool Adafruit_PN532::tgResponseToInitiator(const uint8_t *buf, uint16_t len) {
++  _tgLastErr = 0;
++  _tgLastStatus = 0;
++  if (!buf || len == 0 || len > 262) {
++    _tgLastErr = 2;
++    return false;
++  }
++
++  uint8_t cmd[1 + 262];
++  cmd[0] = PN532_COMMAND_TGRESPONSETOINITIATOR;
++  memcpy(cmd + 1, buf, len);
++  if (!sendCommandCheckAck(cmd, (uint16_t)(len + 1), 2000)) {
++    _tgLastErr = 1;
++    return false;
++  }
++
++  memset(pn532_packetbuffer, 0, 16);
++  readdata(pn532_packetbuffer, 16);
++  if (pn532_packetbuffer[6] != 0x91) {
++    _tgLastErr = 3;
++    return false;
++  }
++  _tgLastStatus = pn532_packetbuffer[7];
++  if ((_tgLastStatus & 0x3F) != 0x00) {
++    _tgLastErr = 4;
++    return false;
 +  }
 +  return true;
  }
  /**************************************************************************/
  /*!
-@@ -1670,28 +1733,49 @@
+@@ -1670,28 +1850,49 @@
      @return  true on success, false otherwise.
  */
  /**************************************************************************/
@@ -280,22 +477,22 @@
 +  pn532_packetbuffer[0] = 0x86; // TgGetData
 +  // Default 8s for POS pauses; card_emulator may use shorter for MODE polling.
 +  if (!sendCommandCheckAck(pn532_packetbuffer, 1, timeout)) {
-+    // Do not Serial.print here - CDC delay blows FWT on the next retry.
++    // Do not Serial.print here — CDC delay blows FWT on the next retry.
      return false;
    }
  
 -  // read data packet
 -  readdata(pn532_packetbuffer, 64);
-+  // Full packbuf - 64 was truncating longer C-APDUs (e.g. GENERATE AC).
-+  // Frame: ... LEN LCS D5 87 STATUS DATA... -> STATUS at 7, DATA at 8.
-+  // LEN = TFI+CMD+STATUS+DATA -> LEN-3 = DATA length (same as InDataExchange).
++  // Full packbuf — 64 was truncating longer C-APDUs (e.g. GENERATE AC).
++  // Frame: … LEN LCS D5 87 STATUS DATA… → STATUS at 7, DATA at 8.
++  // LEN = TFI+CMD+STATUS+DATA → LEN-3 = DATA length (same as InDataExchange).
 +  memset(pn532_packetbuffer, 0, PN532_PACKBUFFSIZ);
 +  readdata(pn532_packetbuffer, PN532_PACKBUFFSIZ);
 +  if (pn532_packetbuffer[3] < 3) {
 +    *cmdlen = 0;
 +    return false;
 +  }
-+  // TgGetData status != 0 -> timeout / released / error.
++  // TgGetData status != 0 → timeout / released / error.
 +  if (pn532_packetbuffer[6] == 0x87 && pn532_packetbuffer[7] != 0x00) {
 +    *cmdlen = 0;
 +    return false;
@@ -319,18 +516,21 @@
  }
  
  /**************************************************************************/
-@@ -1704,23 +1790,18 @@
+@@ -1703,24 +1904,20 @@
+     @return  true on success, false otherwise.
  */
  /**************************************************************************/
- uint8_t Adafruit_PN532::setDataTarget(uint8_t *cmd, uint8_t cmdlen) {
+-uint8_t Adafruit_PN532::setDataTarget(uint8_t *cmd, uint8_t cmdlen) {
 -  uint8_t length;
 -  // cmd1[0] = 0x8E; Must!
 -
 -  if (!sendCommandCheckAck(cmd, cmdlen))
-+  // cmd[0]: 0x8E TgSetData (final) or 0x94 TgSetMetaData (chaining MI=1)
-+  if (!cmd || cmdlen < 1)
++uint8_t Adafruit_PN532::setDataTarget(uint8_t *cmd, uint16_t cmdlen) {
++  // PICC ISO-DEP: TgSetData only (0x8E). TgSetMetaData (0x94) is DEP-only and
++  // returns syntax error while activated as ISO14443-4 PICC (NXP UM §7.3.18).
++  // DataOut ≤262; PN532 does RF I-block chaining from FSD automatically.
++  if (cmdlen < 1 || cmd[0] != 0x8E || cmdlen > 263)
 +    return false;
-+  uint8_t expect = (cmd[0] == 0x94) ? 0x95 : 0x8F;
 +  if (!sendCommandCheckAck(cmd, cmdlen, 2000))
      return false;
  
@@ -342,14 +542,146 @@
 -  }
 -  // cmdl = 0
 -  cmdlen = length;
--
--  int offset = 6;
--  return (pn532_packetbuffer[offset] == 0x15);
 +  memset(pn532_packetbuffer, 0, 16);
 +  readdata(pn532_packetbuffer, 16);
-+
-+  return (pn532_packetbuffer[6] == expect &&
+ 
+-  int offset = 6;
+-  return (pn532_packetbuffer[offset] == 0x15);
++  return (pn532_packetbuffer[6] == 0x8F &&
 +          (pn532_packetbuffer[7] & 0x3F) == 0x00);
  }
  
  /**************************************************************************/
+@@ -1732,89 +1929,54 @@
+     @param  cmdlen    Command length in bytes
+ */
+ /**************************************************************************/
+-void Adafruit_PN532::writecommand(uint8_t *cmd, uint8_t cmdlen) {
++void Adafruit_PN532::writecommand(uint8_t *cmd, uint16_t cmdlen) {
++  /* cmdlen = PD0..PDn only (excludes TFI). Body length = TFI + cmdlen. */
++  const uint16_t bodyLen = (uint16_t)(cmdlen + 1); /* TFI + PD */
++  const bool extended = bodyLen > 255;
++  /* Max DataOut for TgSetData is 262 → body ≤ 263; header ≤ 11 → ~275. */
++  uint8_t packet[280];
++  uint16_t outLen = 0;
++
+   if (spi_dev) {
+-    // SPI command write.
+-    uint8_t checksum;
+-    uint8_t packet[9 + cmdlen];
+-    uint8_t *p = packet;
+-    cmdlen++;
+-
+-    p[0] = PN532_SPI_DATAWRITE;
+-    p++;
+-
+-    p[0] = PN532_PREAMBLE;
+-    p++;
+-    p[0] = PN532_STARTCODE1;
+-    p++;
+-    p[0] = PN532_STARTCODE2;
+-    p++;
+-    checksum = PN532_PREAMBLE + PN532_STARTCODE1 + PN532_STARTCODE2;
+-
+-    p[0] = cmdlen;
+-    p++;
+-    p[0] = ~cmdlen + 1;
+-    p++;
+-
+-    p[0] = PN532_HOSTTOPN532;
+-    p++;
+-    checksum += PN532_HOSTTOPN532;
+-
+-    for (uint8_t i = 0; i < cmdlen - 1; i++) {
+-      p[0] = cmd[i];
+-      p++;
+-      checksum += cmd[i];
+-    }
++    packet[outLen++] = PN532_SPI_DATAWRITE;
++  }
+ 
+-    p[0] = ~checksum;
+-    p++;
+-    p[0] = PN532_POSTAMBLE;
+-    p++;
++  packet[outLen++] = PN532_PREAMBLE;
++  packet[outLen++] = PN532_STARTCODE1;
++  packet[outLen++] = PN532_STARTCODE2;
++
++  uint8_t checksum = PN532_PREAMBLE + PN532_STARTCODE1 + PN532_STARTCODE2;
++
++  if (extended) {
++    /* 00 00 FF FF FF LENM LENL LCS TFI PD… DCS 00 */
++    packet[outLen++] = 0xFF;
++    packet[outLen++] = 0xFF;
++    uint8_t lenm = (uint8_t)(bodyLen >> 8);
++    uint8_t lenl = (uint8_t)(bodyLen & 0xFF);
++    packet[outLen++] = lenm;
++    packet[outLen++] = lenl;
++    packet[outLen++] = (uint8_t)(~(lenm + lenl) + 1);
++  } else {
++    packet[outLen++] = (uint8_t)bodyLen;
++    packet[outLen++] = (uint8_t)(~(uint8_t)bodyLen + 1);
++  }
+ 
+-#ifdef PN532DEBUG
+-    Serial.print("Sending : ");
+-    for (int i = 1; i < 8 + cmdlen; i++) {
+-      Serial.print("0x");
+-      Serial.print(packet[i], HEX);
+-      Serial.print(", ");
+-    }
+-    Serial.println();
+-#endif
++  packet[outLen++] = PN532_HOSTTOPN532;
++  checksum = (uint8_t)(checksum + PN532_HOSTTOPN532);
+ 
+-    spi_dev->write(packet, 8 + cmdlen);
+-  } else if (i2c_dev || ser_dev) {
+-    // I2C or Serial command write.
+-    uint8_t packet[8 + cmdlen];
+-    uint8_t LEN = cmdlen + 1;
+-
+-    packet[0] = PN532_PREAMBLE;
+-    packet[1] = PN532_STARTCODE1;
+-    packet[2] = PN532_STARTCODE2;
+-    packet[3] = LEN;
+-    packet[4] = ~LEN + 1;
+-    packet[5] = PN532_HOSTTOPN532;
+-    uint8_t sum = 0;
+-    for (uint8_t i = 0; i < cmdlen; i++) {
+-      packet[6 + i] = cmd[i];
+-      sum += cmd[i];
+-    }
+-    packet[6 + cmdlen] = ~(PN532_HOSTTOPN532 + sum) + 1;
+-    packet[7 + cmdlen] = PN532_POSTAMBLE;
++  for (uint16_t i = 0; i < cmdlen; i++) {
++    packet[outLen++] = cmd[i];
++    checksum = (uint8_t)(checksum + cmd[i]);
++  }
+ 
+-#ifdef PN532DEBUG
+-    Serial.print("Sending : ");
+-    for (int i = 1; i < 8 + cmdlen; i++) {
+-      Serial.print("0x");
+-      Serial.print(packet[i], HEX);
+-      Serial.print(", ");
+-    }
+-    Serial.println();
+-#endif
++  packet[outLen++] = (uint8_t)(~checksum);
++  packet[outLen++] = PN532_POSTAMBLE;
+ 
+-    if (i2c_dev) {
+-      i2c_dev->write(packet, 8 + cmdlen);
+-    } else {
+-      ser_dev->write(packet, 8 + cmdlen);
+-    }
++  if (spi_dev) {
++    spi_dev->write(packet, outLen);
++  } else if (i2c_dev) {
++    i2c_dev->write(packet + 0, outLen); /* no SPI_DATAWRITE prefix */
++  } else if (ser_dev) {
++    ser_dev->write(packet, outLen);
+   }
+ }

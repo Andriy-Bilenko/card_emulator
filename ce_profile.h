@@ -9,10 +9,11 @@
 #include <stdint.h>
 
 #define CE_PROF_MAGIC 0x35503654u
-#define CE_PROF_VERSION 6
+#define CE_PROF_VERSION 7 /* packs v7; unpack also accepts v6 MC blobs */
+#define CE_PROF_VERSION_MIN 6
 #define CE_MAX_AID 16		 // up to 16 bytes
 #define CE_MAX_FCI 200		 // bytes
-#define CE_MAX_GPO 100		 // bytes
+#define CE_MAX_GPO 100		 // stored static GPO (MC); Visa builds live
 #define CE_MAX_APPS 5		 // count of apps
 #define CE_MAX_SHARED_REC 8	 // up to 8 PSE “shared” EF records
 #define CE_MAX_APP_REC 72	 // AFL + blind SFI scan (Oshchad-class dumps)
@@ -22,19 +23,26 @@
 #define CE_MAX_CDOL 128			 // CDOL template max size in bytes
 #define CE_MAX_ICC 256			 // max byte buffer for ICC RSA key material
 #define CE_MAX_IAD 48			 // Issuer Application Data, up to X bytes
+#define CE_MAX_TRACK2 20
+#define CE_MAX_PDOL 64
+#define CE_MAX_NAME 26
+#define CE_MAX_CARD_AUTH 16
 #define CE_MAX_BLOB 8192		 // max CeProfile size in bytes
 #define CE_MAX_RECORDS_TOTAL 86	 // total max count of EF records
 
 #define CE_FLAG_HAS_IMK 0x01
 #define CE_FLAG_HAS_LIVE_AC 0x02
-#define CE_FLAG_HAS_PSE 0x04
+#define CE_FLAG_HAS_PSE 0x04 /* profile-level PSE present */
+#define CE_FLAG_QVSDC 0x04	 /* app-level: Visa qVSDC live GPO */
 #define CE_FLAG_HAS_ICC 0x08
 #define CE_FLAG_HAS_IAD 0x10
 #define CE_FLAG_PPSE_DERIVED 0x20 /* profile-level */
 #define CE_FLAG_CRM_OSHCHAD \
 	0x20 /* app-level, P1+amount CID/IAD + GET DATA walls */
 #define CE_FLAG_HAS_IDN 0x40
-#define CE_FLAG_VALID 0x80
+#define CE_FLAG_FORCE_AAC \
+	0x80 /* app-level: always return AAC (demo declines) */
+#define CE_FLAG_VALID 0x80 /* profile-level only — do not OR onto apps */
 
 #define CE_SEL_NONE 0
 #define CE_SEL_PPSE 1
@@ -79,6 +87,23 @@ struct CeApp {
 	uint8_t iccD[CE_MAX_ICC];
 	uint8_t iccELen;
 	uint8_t iccE[3];
+	/* v7 Visa qVSDC (unused / zero for MC) */
+	uint8_t track2Len;
+	uint8_t track2[CE_MAX_TRACK2];
+	uint8_t pdolLen;
+	uint8_t pdol[CE_MAX_PDOL];
+	uint8_t nameLen;
+	uint8_t name[CE_MAX_NAME];
+	uint8_t ctq[2];
+	uint8_t ffi[4];
+	uint8_t cvn;
+	uint8_t dki;
+	uint8_t aipOda[2];
+	uint8_t aipOdaLen;
+	uint8_t aflOdaLen;
+	uint8_t aflOda[16];
+	uint8_t cardAuthLen;
+	uint8_t cardAuth[CE_MAX_CARD_AUTH];
 };
 
 // one bank card

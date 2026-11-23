@@ -5,15 +5,60 @@
 
 #include "ce_profile.h"
 
+#include <string.h>
+
+#ifdef CE_HOST_TEST
+#include "host_hooks.h"
+#else
 #include <FS.h>
 #include <SPIFFS.h>
-#include <string.h>
+#endif
 
 #include "log.h"
 
 CeProfile gProfile;
 
+#ifndef CE_HOST_TEST
 static const char* kPath = "/t6.bin";
+#endif
+
+#ifdef CE_HOST_TEST
+/* Host build: the SPIFFS file /t6.bin is one in-memory blob. */
+static uint8_t gHostBlob[CE_MAX_BLOB];
+static size_t gHostBlobLen = 0;
+static bool gHostHave = false;
+static bool gHostMountFail = false;
+static bool gHostOpenFail = false;
+static bool gHostShortWrite = false;
+static bool gFsOk = false;
+
+void ceHostFsReset() {
+	gHostBlobLen = 0;
+	gHostHave = false;
+	gHostMountFail = false;
+	gHostOpenFail = false;
+	gHostShortWrite = false;
+	gFsOk = false;
+}
+void ceHostFsSetFail(bool mountFail, bool openFail, bool shortWrite) {
+	gHostMountFail = mountFail;
+	gHostOpenFail = openFail;
+	gHostShortWrite = shortWrite;
+	gFsOk = false;
+}
+void ceHostFsSetBlob(const uint8_t* b, size_t n) {
+	if (n > CE_MAX_BLOB) n = CE_MAX_BLOB;
+	if (n) memcpy(gHostBlob, b, n);
+	gHostBlobLen = n;
+	gHostHave = true;
+}
+size_t ceHostFsGetBlob(uint8_t* b, size_t cap) {
+	size_t n = gHostBlobLen < cap ? gHostBlobLen : cap;
+	memcpy(b, gHostBlob, n);
+	return n;
+}
+bool ceHostFsHave() { return gHostHave; }
+#endif
 
 /**
  * @brief takes n bytes from the input buffer
@@ -128,6 +173,18 @@ static bool packPutRecs(uint8_t* blob, size_t* n, size_t cap, const CeRecord* r,
 	return true;
 }
 
+#ifdef CE_HOST_TEST
+// host: "mount" always works unless a test injected a failure
+static bool ensureFs() {
+	if (gFsOk) return true;
+	if (gHostMountFail) {
+		log("ERR spiffs begin");
+		return false;
+	}
+	gFsOk = true;
+	return true;
+}
+#else
 // ensures the SPIFFS filesystem is mounted
 static bool ensureFs() {
 	static bool ok = false;
@@ -139,6 +196,7 @@ static bool ensureFs() {
 	ok = true;
 	return true;
 }
+#endif
 
 /**
  * @brief finds a tag in the EMV data
@@ -217,8 +275,9 @@ bool ceProfileUnpack(const uint8_t* blob, size_t len, CeProfile* out) {
 	size_t left = len - 4;
 	uint8_t ver = 0, flags = 0, nApps = 0;
 	if (!take(&p, &left, &ver, 1) || !take(&p, &left, &flags, 1)) return false;
-	if (ver != CE_PROF_VERSION) {
-		log("ERR profile ver=%u want=%u", ver, CE_PROF_VERSION);
+	if (ver < CE_PROF_VERSION_MIN || ver > CE_PROF_VERSION) {
+		log("ERR profile ver=%u want=%u..%u", ver, CE_PROF_VERSION_MIN,
+			CE_PROF_VERSION);
 		return false;
 	}
 	out->version = ver;
@@ -274,6 +333,23 @@ bool ceProfileUnpack(const uint8_t* blob, size_t len, CeProfile* out) {
 			a->flags = (uint8_t)(a->flags & ~CE_FLAG_HAS_ICC);
 			a->iccNLen = a->iccDLen = a->iccELen = 0;
 		}
+		if (ver >= 7) {
+			if (!takeBlob(&p, &left, a->track2, &a->track2Len, CE_MAX_TRACK2))
+				return false;
+			if (!takeBlob(&p, &left, a->pdol, &a->pdolLen, CE_MAX_PDOL))
+				return false;
+			if (!takeBlob(&p, &left, a->name, &a->nameLen, CE_MAX_NAME))
+				return false;
+			if (!take(&p, &left, a->ctq, 2)) return false;
+			if (!take(&p, &left, a->ffi, 4)) return false;
+			if (!take(&p, &left, &a->cvn, 1)) return false;
+			if (!take(&p, &left, &a->dki, 1)) return false;
+			if (!takeBlob(&p, &left, a->aipOda, &a->aipOdaLen, 2)) return false;
+			if (!takeBlob(&p, &left, a->aflOda, &a->aflOdaLen, 16)) return false;
+			if (!takeBlob(&p, &left, a->cardAuth, &a->cardAuthLen,
+						  CE_MAX_CARD_AUTH))
+				return false;
+		}
 	}
 	if (totalRec > CE_MAX_RECORDS_TOTAL) return false;
 
@@ -298,7 +374,7 @@ bool ceProfileSave(const CeProfile* p) {
 	if (!packPutBlob(blob, &n, sizeof(blob), p->ppse, p->ppseLen) ||
 		!packPutBlob(blob, &n, sizeof(blob), p->pse, p->pseLen) ||
 		!packPutRecs(blob, &n, sizeof(blob), p->shared, p->numShared))
-		return false;
+		return false;  // GCOVR_EXCL_LINE: header+ppse+pse+shared <= ~2.5 KB
 	if (n + 1 > sizeof(blob)) return false;
 	blob[n++] = p->numApps;
 	for (uint8_t i = 0; i < p->numApps; i++) {
@@ -343,12 +419,48 @@ bool ceProfileSave(const CeProfile* p) {
 			blob[n++] = 0;
 			blob[n++] = 0;
 		}
+		/* Always write v7 trailer (device packs CE_PROF_VERSION) */
+		if (!packPutBlob(blob, &n, sizeof(blob), a->track2, a->track2Len) ||
+			!packPutBlob(blob, &n, sizeof(blob), a->pdol, a->pdolLen) ||
+			!packPutBlob(blob, &n, sizeof(blob), a->name, a->nameLen))
+			return false;
+		if (n + 2 + 4 + 2 + 1 + a->aipOdaLen + 1 + a->aflOdaLen + 1 +
+				a->cardAuthLen >
+			sizeof(blob))
+			return false;
+		memcpy(blob + n, a->ctq, 2);
+		n += 2;
+		memcpy(blob + n, a->ffi, 4);
+		n += 4;
+		blob[n++] = a->cvn;
+		blob[n++] = a->dki;
+		blob[n++] = a->aipOdaLen;
+		memcpy(blob + n, a->aipOda, a->aipOdaLen);
+		n += a->aipOdaLen;
+		blob[n++] = a->aflOdaLen;
+		memcpy(blob + n, a->aflOda, a->aflOdaLen);
+		n += a->aflOdaLen;
+		blob[n++] = a->cardAuthLen;
+		memcpy(blob + n, a->cardAuth, a->cardAuthLen);
+		n += a->cardAuthLen;
 	}
 
+#ifdef CE_HOST_TEST
+	if (gHostOpenFail) return false;
+	size_t w = n;
+	if (gHostShortWrite) {
+		w = n - 1;
+	} else {
+		memcpy(gHostBlob, blob, n);
+		gHostBlobLen = n;
+		gHostHave = true;
+	}
+#else
 	File f = SPIFFS.open(kPath, FILE_WRITE);
 	if (!f) return false;
 	size_t w = f.write(blob, n);
 	f.close();
+#endif
 	if (w != n) return false;
 	log("profile saved apps=%u bytes=%u", p->numApps, (unsigned)n);
 	return true;
@@ -356,12 +468,19 @@ bool ceProfileSave(const CeProfile* p) {
 
 bool ceProfileLoad(CeProfile* p) {
 	ceProfileClear(p);
+	static uint8_t blob[CE_MAX_BLOB];
+#ifdef CE_HOST_TEST
+	if (!ensureFs() || !gHostHave) return false;
+	if (gHostOpenFail) return false;
+	size_t n = gHostBlobLen;
+	memcpy(blob, gHostBlob, n);
+#else
 	if (!ensureFs() || !SPIFFS.exists(kPath)) return false;
 	File f = SPIFFS.open(kPath, FILE_READ);
 	if (!f) return false;
-	static uint8_t blob[CE_MAX_BLOB];
 	size_t n = f.read(blob, sizeof(blob));
 	f.close();
+#endif
 	if (n == 0) return false;
 	return ceProfileUnpack(blob, n, p);
 }

@@ -154,6 +154,15 @@ static bool mac_ac(const uint8_t sk16[16], const uint8_t* data, size_t len,
  */
 static bool compute_ac(const CeApp* a, uint16_t atc, const uint8_t* tx,
 					   size_t txLen, uint8_t ac8[8]) {
+	/*
+	 * Book 2 / scheme CVN: Option-A UDK + ATC session key + Retail MAC.
+	 * Profile a->cvn selects this common path for CVN 10/12/14/17-style
+	 * contactless ACs used by kit plastics. Unknown CVN still uses the same
+	 * derivation (issuer verify is out of scope); extend here when a second
+	 * algorithm is proven against Book 2 + plastic oracle.
+	 */
+	(void)a->cvn;
+	(void)a->dki;
 	uint8_t udk[16], sk[16];
 	if (!derive_udk(a, udk)) return false;
 	if (!session_key(udk, atc, sk)) return false;

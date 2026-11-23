@@ -65,12 +65,20 @@ bool nfcAsTarget(uint16_t timeoutMs = 0);
 bool nfcGetData(uint8_t* cmd, uint8_t* cmdLen);
 
 /**
- * @brief Send one R-APDU (TgSetData, chains via TgSetMetaData if >253)
+ * @brief Send one R-APDU via soft ISO-DEP (I-block MI chaining if > FSD INF)
  * @param apdu    response bytes including SW
- * @param apduLen length in bytes (≤ CE_MAX_APDU_REC)
+ * @param apduLen length in bytes (≤ CE_MAX_APDU_REC; Visa fDDA needs 255)
  * @return true if PN532 accepted the frame(s)
  */
 bool nfcSetData(const uint8_t* apdu, size_t apduLen);
+
+/**
+ * @brief S(WTX) — call before slow crypto (fDDA RSA) so FWT does not expire
+ */
+bool nfcWtx(uint8_t power = 1);
+
+/** @brief Soft ISO-DEP saw a fatal RF status (release/CRC) — end session */
+bool nfcRfDead();
 
 /**
  * @brief Prints the “AsTarget OK…” log line later, not during the RF exchange

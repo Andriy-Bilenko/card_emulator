@@ -1,0 +1,416 @@
+// Kernels 4–7: Amex Format-1 GPO, JCB/UP Format-2+GENAC, Discover MSD GPO.
+#include <gtest/gtest.h>
+
+#include "test_util.h"
+
+using namespace cetest;
+
+namespace {
+
+Bytes gpoEmpty() { return H("80A8000002830000"); }
+
+Bytes genacArqc(const Bytes& cdol) {
+	Bytes c = H("80AE8000");
+	c.push_back((uint8_t)cdol.size());
+	c.insert(c.end(), cdol.begin(), cdol.end());
+	c.push_back(0x00);
+	return c;
+}
+
+/* Sum of lengths in a CDOL tag list (mirrors ce_emulate cdol1_data_len). */
+size_t cdolDataLen(const uint8_t* cdol, uint8_t cdolLen) {
+	size_t i = 0, n = 0;
+	while (i < cdolLen) {
+		uint8_t t = cdol[i++];
+		if ((t & 0x1F) == 0x1F) {
+			if (i >= cdolLen) break;
+			i++;
+		}
+		if (i >= cdolLen) break;
+		n += cdol[i++];
+	}
+	return n;
+}
+
+Bytes zeroCdolFor(const CeApp& a) {
+	size_t n = cdolDataLen(a.cdol1, a.cdol1Len);
+	if (n == 0) n = 4;
+	return Bytes(n, 0);
+}
+
+}  // namespace
+
+TEST(Kernel4Amex, Format1GpoFromKit) {
+	resetAll();
+	CeProfile* p = newProfile();
+	ASSERT_TRUE(loadKitBlob("Amex_XP_EP008", p));
+	CeApp* a = &p->apps[0];
+	ASSERT_EQ(a->aid[0], 0xA0);
+	ASSERT_EQ(a->aid[4], 0x25);
+	ASSERT_EQ(a->gpo[0], 0x80) << "Expresspay Format-1";
+	/* MagStripe-only AIP 1900 — expected Try Another Interface on C-4 readers */
+	EXPECT_EQ(a->gpo[2], 0x19);
+	EXPECT_EQ(a->gpo[3], 0x00);
+
+	ASSERT_EQ(apdu(p, selectPpse()).sw(), 0x9000);
+	ASSERT_EQ(apdu(p, selectAid(*a)).sw(), 0x9000);
+	Rapdu g = apdu(p, gpoEmpty());
+	ASSERT_EQ(g.sw(), 0x9000);
+	EXPECT_EQ(g.v[0], 0x80);
+	EXPECT_EQ(g.hex().substr(0, 8), hexOf(Bytes(a->gpo, a->gpo + 4)));
+}
+
+TEST(Kernel4Amex, EmvModeAipFromKit) {
+	resetAll();
+	CeProfile* p = newProfile();
+	ASSERT_TRUE(loadKitBlob("Amex_XP_EP005_EMV", p));
+	CeApp* a = &p->apps[0];
+	ASSERT_EQ(a->gpo[0], 0x80);
+	/* Docs AIP: CDA + EMV mode (19 80) */
+	EXPECT_EQ(a->gpo[2], 0x19);
+	EXPECT_EQ(a->gpo[3], 0x80) << "EMV-mode AIP byte2 b8";
+	ASSERT_EQ(apdu(p, selectAid(*a)).sw(), 0x9000);
+	Rapdu g = apdu(p, gpoEmpty());
+	ASSERT_EQ(g.sw(), 0x9000);
+	EXPECT_EQ(g.v[3], 0x80);
+}
+
+TEST(Kernel4Amex, ForceAacGenAc) {
+	/* DOCS-PURE: kit FORCE_AAC flag is ignored — GEN AC follows P1 (ARQC). */
+	resetAll();
+	CeProfile* p = newProfile();
+	ASSERT_TRUE(loadKitBlob("Amex_XP_EP008_FORCE_AAC", p));
+	CeApp* a = &p->apps[0];
+	/* DOCS-PURE: FORCE_AAC flag no longer set from CardImage. */
+	EXPECT_FALSE(a->flags & CE_FLAG_FORCE_AAC);
+	ASSERT_TRUE(a->flags & CE_FLAG_HAS_IMK);
+	ASSERT_EQ(a->cdol1Len, 3);  // 9F37 04 — Amex short CDOL1
+	ASSERT_EQ(apdu(p, selectAid(*a)).sw(), 0x9000);
+	ASSERT_EQ(apdu(p, gpoEmpty()).sw(), 0x9000);
+	Rapdu r = apdu(p, genacArqc(zeroCdolFor(*a)));
+	ASSERT_EQ(r.sw(), 0x9000);
+	Bytes cid;
+	ASSERT_TRUE(tlvGet(r.v, 0x9F27, &cid));
+	EXPECT_EQ(cid, H("80"));
+}
+
+TEST(Kernel5Jcb, SelectGpoGenAcFromKit) {
+	resetAll();
+	CeProfile* p = newProfile();
+	ASSERT_TRUE(loadKitBlob("JCB_TCI_TestCard_A", p));
+	CeApp* a = &p->apps[0];
+	ASSERT_EQ(a->aid[4], 0x65);
+	ASSERT_EQ(a->gpo[0], 0x77);
+	EXPECT_TRUE(tlvGet(Bytes(a->gpo, a->gpo + a->gpoLen), 0x94));
+	EXPECT_FALSE(tlvGet(Bytes(a->gpo, a->gpo + a->gpoLen), 0x57));
+	ASSERT_TRUE(a->flags & CE_FLAG_HAS_IMK);
+	ASSERT_GT(a->cdol1Len, 0);
+
+	ASSERT_EQ(apdu(p, selectPpse()).sw(), 0x9000);
+	EXPECT_TRUE(apdu(p, selectPpse()).has(H("9F2A0105")));
+	ASSERT_EQ(apdu(p, selectAid(*a)).sw(), 0x9000);
+	ASSERT_EQ(apdu(p, gpoEmpty()).sw(), 0x9000);
+	Rapdu r = apdu(p, genacArqc(zeroCdolFor(*a)));
+	ASSERT_EQ(r.sw(), 0x9000);
+	Bytes cid;
+	ASSERT_TRUE(tlvGet(r.v, 0x9F27, &cid));
+	EXPECT_EQ(cid, H("80"));
+	/* Book C-5 Table 4-3/4-4: 9F50 Cardholder Verification Status mandatory. */
+	Bytes cvs;
+	ASSERT_TRUE(tlvGet(r.v, 0x9F50, &cvs));
+	EXPECT_EQ(cvs, H("00"));
+}
+
+TEST(Kernel6Discover, MsdGpoHasTrack2) {
+	resetAll();
+	CeProfile* p = newProfile();
+	ASSERT_TRUE(loadKitBlob("Discover_Card03", p));
+	CeApp* a = &p->apps[0];
+	ASSERT_EQ(a->aid[4], 0x52);
+	ASSERT_EQ(a->gpo[0], 0x77);
+	Bytes gpo(a->gpo, a->gpo + a->gpoLen);
+	Bytes t2;
+	ASSERT_TRUE(tlvGet(gpo, 0x57, &t2));
+	/* C-6 Fig 3-10 MagStripe static template: 57/5F34/5F25/9F08 — not 9F6B. */
+	EXPECT_FALSE(tlvGet(gpo, 0x9F6B));
+	EXPECT_TRUE(tlvGet(gpo, 0x5F25));
+	EXPECT_TRUE(tlvGet(gpo, 0x9F08));
+	EXPECT_TRUE(tlvGet(gpo, 0x5F34));
+
+	ASSERT_EQ(apdu(p, selectPpse()).sw(), 0x9000);
+	EXPECT_TRUE(apdu(p, selectPpse()).has(H("9F2A0106")));
+	ASSERT_EQ(apdu(p, selectAid(*a)).sw(), 0x9000);
+	/* Live C-6 MagStripe GPO: Fig 3-9 + Fig 3-10 MagStripe tags. */
+	Rapdu g = apdu(p, gpoEmpty());
+	ASSERT_EQ(g.sw(), 0x9000);
+	EXPECT_EQ(g.v[0], 0x77);
+	EXPECT_TRUE(tlvGet(g.v, 0x57));
+	EXPECT_FALSE(tlvGet(g.v, 0x9F6B));
+	EXPECT_TRUE(tlvGet(g.v, 0x5F25));
+	EXPECT_TRUE(tlvGet(g.v, 0x9F08));
+	EXPECT_TRUE(tlvGet(g.v, 0x5F34));
+	EXPECT_TRUE(tlvGet(g.v, 0x9F36));
+	EXPECT_TRUE(tlvGet(g.v, 0x9F10));
+	EXPECT_TRUE(tlvGet(g.v, 0x9F27));
+	EXPECT_TRUE(tlvGet(g.v, 0x9F71));
+	Bytes cid;
+	ASSERT_TRUE(tlvGet(g.v, 0x9F27, &cid));
+	EXPECT_EQ(cid, H("80"));
+}
+
+TEST(Kernel6Discover, EmvGpoHasAflAndMandatoryC6Tags) {
+	/* C-6 Fig 3-9 + Table 4-4 Online ARQC/no-CDA: AFL → no 57/5F34 in GPO. */
+	resetAll();
+	CeProfile* p = newProfile();
+	ASSERT_TRUE(loadKitBlob("Discover_Card25", p));
+	CeApp* a = &p->apps[0];
+	Bytes staticGpo(a->gpo, a->gpo + a->gpoLen);
+	EXPECT_TRUE(tlvGet(staticGpo, 0x94));
+	ASSERT_EQ(apdu(p, selectAid(*a)).sw(), 0x9000);
+	Rapdu g = apdu(p, gpoEmpty());
+	ASSERT_EQ(g.sw(), 0x9000);
+	EXPECT_TRUE(tlvGet(g.v, 0x82));
+	EXPECT_TRUE(tlvGet(g.v, 0x94));
+	EXPECT_TRUE(tlvGet(g.v, 0x9F36));
+	EXPECT_TRUE(tlvGet(g.v, 0x9F10));
+	EXPECT_TRUE(tlvGet(g.v, 0x9F27));
+	EXPECT_TRUE(tlvGet(g.v, 0x9F71));
+	EXPECT_TRUE(tlvGet(g.v, 0x9F26));
+	EXPECT_FALSE(tlvGet(g.v, 0x57));
+	EXPECT_FALSE(tlvGet(g.v, 0x5F34));
+	EXPECT_FALSE(tlvGet(g.v, 0x9F6B));
+	Bytes cid;
+	ASSERT_TRUE(tlvGet(g.v, 0x9F27, &cid));
+	EXPECT_EQ(cid, H("80")); /* Table 4-4 Online ARQC, no CDA */
+}
+
+TEST(Kernel6Discover, UsDebitRid324Kernel6) {
+	resetAll();
+	CeProfile* p = newProfile();
+	ASSERT_TRUE(loadKitBlob("Discover_Card06_USDebit", p));
+	CeApp* a = &p->apps[0];
+	ASSERT_EQ(a->aid[3], 0x03);
+	ASSERT_EQ(a->aid[4], 0x24);
+	ASSERT_EQ(apdu(p, selectPpse()).sw(), 0x9000);
+	EXPECT_TRUE(apdu(p, selectPpse()).has(H("9F2A0106")));
+	ASSERT_EQ(apdu(p, selectAid(*a)).sw(), 0x9000);
+	ASSERT_EQ(apdu(p, gpoEmpty()).sw(), 0x9000);
+}
+
+TEST(Kernel6Discover, LiveGpoRefusesWithoutCpr) {
+	/* Fig 3-9 9F71 from image CPR only — no default capabilities invent. */
+	resetAll();
+	CeProfile* p = newProfile();
+	ASSERT_TRUE(loadKitBlob("Discover_Card03", p));
+	CeApp* a = &p->apps[0];
+	a->ffi[0] = 0;
+	a->ffi[1] = 0;
+	ASSERT_EQ(apdu(p, selectAid(*a)).sw(), 0x9000);
+	EXPECT_EQ(apdu(p, gpoEmpty()).sw(), 0x6985);
+}
+
+TEST(Kernel6Discover, LiveGpoForceAacWithImageCpr) {
+	/* DOCS-PURE: FORCE_AAC ignored; empty IAD refuses (Fig 3-9 9F10 mandatory). */
+	resetAll();
+	CeProfile* p = newProfile();
+	ASSERT_TRUE(loadKitBlob("Discover_Card03", p));
+	CeApp* a = &p->apps[0];
+	a->flags = (uint8_t)((a->flags & ~CE_FLAG_HAS_IAD) | CE_FLAG_FORCE_AAC);
+	a->iadLen = 0;
+	ASSERT_EQ(apdu(p, selectAid(*a)).sw(), 0x9000);
+	EXPECT_EQ(apdu(p, gpoEmpty()).sw(), 0x6985);
+}
+
+TEST(Kernel6Discover, LiveGpoUsesImageIad) {
+	resetAll();
+	CeProfile* p = newProfile();
+	ASSERT_TRUE(loadKitBlob("Discover_Card03", p));
+	CeApp* a = &p->apps[0];
+	a->flags |= CE_FLAG_HAS_IAD;
+	a->iadLen = 8;
+	memset(a->iad, 0x11, 8);
+	ASSERT_EQ(apdu(p, selectAid(*a)).sw(), 0x9000);
+	Rapdu g = apdu(p, gpoEmpty());
+	ASSERT_EQ(g.sw(), 0x9000);
+	Bytes iad;
+	ASSERT_TRUE(tlvGet(g.v, 0x9F10, &iad));
+	EXPECT_EQ(iad.size(), 8u);
+	EXPECT_EQ(iad, Bytes(8, 0x11));  // short IAD: no AC overlay on CVR
+	/* Long IAD (≥18): trailing 4 bytes are discretionary — overlay AC. */
+	a->iadLen = 18;
+	memset(a->iad, 0x22, 18);
+	g = apdu(p, gpoEmpty());
+	ASSERT_EQ(g.sw(), 0x9000);
+	ASSERT_TRUE(tlvGet(g.v, 0x9F10, &iad));
+	ASSERT_EQ(iad.size(), 18u);
+	EXPECT_EQ(Bytes(iad.begin(), iad.begin() + 14), Bytes(14, 0x22));
+	EXPECT_NE(Bytes(iad.end() - 4, iad.end()), Bytes(4, 0x22));
+}
+
+TEST(Kernel6Discover, LiveGpoFailsWithoutTrack2) {
+	resetAll();
+	CeProfile* p = newProfile();
+	ASSERT_TRUE(loadKitBlob("Discover_Card03", p));
+	CeApp* a = &p->apps[0];
+	a->track2Len = 0;
+	ASSERT_EQ(apdu(p, selectAid(*a)).sw(), 0x9000);
+	EXPECT_EQ(apdu(p, gpoEmpty()).sw(), 0x6985);
+}
+
+TEST(Kernel6Discover, LiveGpoRefusesWithoutEffOrAppVer) {
+	/* Fig 3-10 MagStripe: 5F25/9F08 from static image GPO only — no defaults. */
+	resetAll();
+	CeProfile* p = newProfile();
+	ASSERT_TRUE(loadKitBlob("Discover_Card03", p));
+	CeApp* a = &p->apps[0];
+	ASSERT_GT(a->track2Len, 0);
+	Bytes body = H("82020000");
+	body.push_back(0x57);
+	body.push_back(a->track2Len);
+	body.insert(body.end(), a->track2, a->track2 + a->track2Len);
+	body.insert(body.end(), {0x5F, 0x34, 0x01, a->psn});
+	Bytes gpo = {0x77, (uint8_t)body.size()};
+	gpo.insert(gpo.end(), body.begin(), body.end());
+	gpo.insert(gpo.end(), {0x90, 0x00});
+	setBlob(a->gpo, &a->gpoLen, gpo);
+	ASSERT_EQ(apdu(p, selectAid(*a)).sw(), 0x9000);
+	EXPECT_EQ(apdu(p, gpoEmpty()).sw(), 0x6985);
+}
+
+TEST(Kernel6Discover, LiveGpoRefusesWithoutImk) {
+	resetAll();
+	CeProfile* p = newProfile();
+	ASSERT_TRUE(loadKitBlob("Discover_Card03", p));
+	CeApp* a = &p->apps[0];
+	ASSERT_EQ(apdu(p, selectAid(*a)).sw(), 0x9000);
+	a->flags = (uint8_t)(a->flags & ~CE_FLAG_HAS_IMK);
+	EXPECT_EQ(apdu(p, gpoEmpty()).sw(), 0x6985);
+}
+
+TEST(Kernel7UnionPay, RefusesGpoWithoutIad) {
+	/* C-7 Table 4-3: 9F10 mandatory from image — no invent. */
+	resetAll();
+	CeProfile* p = newProfile();
+	ASSERT_TRUE(loadKitBlob("UP_QPC01", p));
+	CeApp* a = &p->apps[0];
+	a->flags = (uint8_t)(a->flags & ~CE_FLAG_HAS_IAD);
+	a->iadLen = 0;
+	ASSERT_EQ(apdu(p, selectAid(*a)).sw(), 0x9000);
+	Rapdu g = apdu(p, H("80A80000238321"
+						"36204000"
+						"000000000100"
+						"000000000000"
+						"0756"
+						"0000000000"
+						"0756"
+						"261122"
+						"00"
+						"AABBCCDD"
+						"00"));
+	EXPECT_EQ(g.sw(), 0x6985);
+}
+
+TEST(Kernel7UnionPay, SelectGpoCryptoInGpo) {
+	/* C-7: disposition/crypto in GPO (qVSDC-like), not GEN AC. */
+	resetAll();
+	CeProfile* p = newProfile();
+	ASSERT_TRUE(loadKitBlob("UP_QPC01", p));
+	CeApp* a = &p->apps[0];
+	ASSERT_EQ(a->aid[4], 0x33);
+	ASSERT_TRUE(a->flags & CE_FLAG_QVSDC);
+	ASSERT_TRUE(a->flags & CE_FLAG_HAS_IMK);
+	ASSERT_GT(a->track2Len, 0);
+
+	ASSERT_EQ(apdu(p, selectPpse()).sw(), 0x9000);
+	EXPECT_TRUE(apdu(p, selectPpse()).has(H("9F2A0107")));
+	ASSERT_EQ(apdu(p, selectAid(*a)).sw(), 0x9000);
+	/* PDOL related (33 B): TTQ|9F02|9F03|9F1A|95|5F2A|9A|9C|9F37 */
+	Rapdu g = apdu(p, H("80A80000238321"
+						"36204000"                 // 9F66 TTQ
+						"000000000100"             // 9F02
+						"000000000000"             // 9F03
+						"0756"                     // 9F1A
+						"0000000000"               // 95
+						"0756"                     // 5F2A
+						"261122"                   // 9A
+						"00"                       // 9C
+						"AABBCCDD"                 // 9F37
+						"00"));
+	ASSERT_EQ(g.sw(), 0x9000) << g.hex();
+	EXPECT_EQ(g.v[0], 0x77);
+	EXPECT_TRUE(tlvGet(g.v, 0x82));
+	EXPECT_TRUE(tlvGet(g.v, 0x9F26));
+	EXPECT_TRUE(tlvGet(g.v, 0x9F27));
+	EXPECT_TRUE(tlvGet(g.v, 0x9F36));
+	EXPECT_TRUE(tlvGet(g.v, 0x57));
+	EXPECT_FALSE(tlvGet(g.v, 0x94)) << "C-7 Table 4-3 ARQC w/o ODA: no AFL";
+	Bytes cid;
+	ASSERT_TRUE(tlvGet(g.v, 0x9F27, &cid));
+	/* C-7 ARQC-without-ODA even when TTQ online-cryptogram bit is clear. */
+	EXPECT_EQ(cid, H("80"));
+	/* No GEN AC on QuickPass path */
+	Rapdu r = apdu(p, genacArqc(zeroCdolFor(*a)));
+	EXPECT_NE(r.sw(), 0x9000);
+}
+
+// Session smoke across one image per new kernel (PPSE→AID→GPO→READs).
+class KitKernels457 : public ::testing::TestWithParam<const char*> {};
+
+/* Build GPO C-APDU from app PDOL; put 36204000 at 9F66 if present. */
+Bytes gpoFromPdol(const CeApp& a) {
+	Bytes related;
+	size_t i = 0;
+	while (i < a.pdolLen) {
+		uint16_t tag = a.pdol[i++];
+		if ((tag & 0x1F) == 0x1F && i < a.pdolLen)
+			tag = (uint16_t)((tag << 8) | a.pdol[i++]);
+		if (i >= a.pdolLen) break;
+		uint8_t ln = a.pdol[i++];
+		Bytes v(ln, 0);
+		if (tag == 0x9F66 && ln == 4) {
+			v[0] = 0x36;
+			v[1] = 0x20;
+			v[2] = 0x40;
+			v[3] = 0x00;
+		}
+		related.insert(related.end(), v.begin(), v.end());
+	}
+	if (related.empty()) return gpoEmpty();
+	Bytes c = H("80A80000");
+	c.push_back((uint8_t)(related.size() + 2));
+	c.push_back(0x83);
+	c.push_back((uint8_t)related.size());
+	c.insert(c.end(), related.begin(), related.end());
+	c.push_back(0x00);
+	return c;
+}
+
+TEST_P(KitKernels457, PpseAidGpoAndReads) {
+	resetAll();
+	CeProfile* p = newProfile();
+	ASSERT_TRUE(loadKitBlob(GetParam(), p)) << GetParam();
+	CeApp* a = &p->apps[0];
+	hostNfcPushCmd(selectPpse());
+	hostNfcPushCmd(selectAid(*a));
+	hostNfcPushCmd(gpoFromPdol(*a));
+	for (uint8_t i = 0; i < a->numRecords; i++) {
+		Bytes c = H("00B2");
+		c.push_back(a->records[i].rec);
+		c.push_back((uint8_t)((a->records[i].sfi << 3) | 4));
+		c.push_back(0);
+		hostNfcPushCmd(c);
+	}
+	ASSERT_TRUE(ceEmulateSession(p));
+	const auto& s = hostNfcAllRapdus();
+	ASSERT_GE(s.size(), 3u);
+	EXPECT_EQ(s[0][0], 0x6F);
+	EXPECT_EQ(s[2].back(), 0x00) << GetParam();
+}
+
+INSTANTIATE_TEST_SUITE_P(
+	K457, KitKernels457,
+	::testing::Values("Amex_XP_EP008", "Amex_XP_EP010", "Amex_XP_EP008_no_ICC",
+					  "JCB_TCI_TestCard_A", "JCB_TCI_TestCard_C_multi",
+					  "Discover_Card25", "Discover_Card06_USDebit",
+					  "Discover_CL_Debit_01", "UP_QPC01", "UP_QPC10_multi",
+					  "UP_QPC19", "UP_QPC22"));

@@ -297,9 +297,17 @@ void ceModeLoop() {
 		}
 		ceModePollSerial();
 		if (gMode != CE_MODE_WRITE) return;
-		if (!nfcAsTarget(0)) return;
+		/* Blocks until FEIG/dump activates; after each session re-arms for purchase. */
+		if (!nfcAsTarget(0)) {
+			log("WRITE AsTarget failed — will retry");
+			delay(300);
+			return;
+		}
 		ceEmulateSession(&gProfile);
 		nfcEndTarget();
-		delay(200);
+		/* Cool-down: tight re-AsTarget under a live FEIG field floods USB/SPI
+		 * and can wedge the host. Prefer lift-and-retap between purchases. */
+		log("WRITE session done — cool-down then re-arm");
+		delay(1500);
 	}
 }

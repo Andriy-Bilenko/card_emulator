@@ -101,6 +101,20 @@ def sock_path(port: str) -> str:
     return f"/tmp/test6_{base}.sock"
 
 
+def listen_already_running(path: str) -> bool:
+    """True if a live listen is accepting on this Unix socket."""
+    if not os.path.exists(path):
+        return False
+    try:
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        probe.settimeout(0.5)
+        probe.connect(path)
+        probe.close()
+        return True
+    except (ConnectionRefusedError, FileNotFoundError, OSError):
+        return False
+
+
 def open_serial(port: str, baud: int) -> serial.Serial:
     ser = serial.Serial()
     ser.port = port
@@ -108,7 +122,19 @@ def open_serial(port: str, baud: int) -> serial.Serial:
     ser.timeout = 0.25
     ser.dsrdtr = False
     ser.rtscts = False
-    ser.open()
+    # One listen only: second open of the same CDC port steals bytes → garbled
+    # MCU logs and hung read/write waiting for acks that never arrive.
+    try:
+        ser.exclusive = True
+    except AttributeError:
+        pass
+    try:
+        ser.open()
+    except serial.SerialException as e:
+        raise serial.SerialException(
+            f"{e} — another process has {port} open. "
+            f"Kill it: pkill -f 'configurer.py listen' && rm -f {sock_path(port)}"
+        ) from None
     time.sleep(0.4)
     try:
         ser.reset_input_buffer()
@@ -231,9 +257,28 @@ def send_via_socket(port: str, lines: list[str], expect: str, timeout_s: float) 
                 cli.close()
                 return 1
         cli.close()
-        print("STATUS FAIL timeout", flush=True)
+        print(
+            "STATUS FAIL timeout — listen did not return STATUS OK. "
+            "Usually: two `listen` processes, or listen stuck on serial. "
+            f"Fix: pkill -f 'configurer.py listen'; rm -f {path}; "
+            "then start ONE listen and retry.",
+            flush=True,
+        )
         return 1
+    except ConnectionRefusedError:
+        # Stale sock file from a dead listen — fall back to direct serial.
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        return -1
     except OSError as e:
+        if getattr(e, "errno", None) in (111, 2):  # ECONNREFUSED / ENOENT
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            return -1
         print(f"STATUS FAIL socket: {e}", flush=True)
         return 1
 
@@ -325,6 +370,14 @@ def cmd_listen(port: str, baud: int, log_file: Path | None) -> int:
     tee.write(f"LOG listen file={log_file}")
 
     path = sock_path(port)
+    if listen_already_running(path):
+        tee.write(
+            f"STATUS FAIL listen already running ({path}). "
+            "Only ONE listen per port. "
+            f"Kill: pkill -f 'configurer.py listen' && rm -f {path}"
+        )
+        tee.close()
+        return 1
     try:
         os.unlink(path)
     except FileNotFoundError:
@@ -348,23 +401,35 @@ def cmd_listen(port: str, baud: int, log_file: Path | None) -> int:
             tee.write(text)
 
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    srv.bind(path)
+    try:
+        srv.bind(path)
+    except OSError as e:
+        tee.write(f"STATUS FAIL bind {path}: {e}")
+        try:
+            ser.close()
+        except Exception:
+            pass
+        tee.close()
+        return 1
     srv.listen(4)
     srv.setblocking(False)
     os.chmod(path, 0o666)
 
-    tee.write(f"listening on {port}")
+    tee.write(f"listening on {port} (sock={path})")
 
     pending: socket.socket | None = None
     pending_expect: str | None = None
+    pending_since: float | None = None
     queue: list[str] = []
     waiting_ack: str | None = None
+    PENDING_TIMEOUT_S = 90.0
 
     def fail_pending(msg: bytes = b"STATUS FAIL\n") -> None:
-        nonlocal pending, pending_expect, queue, waiting_ack
+        nonlocal pending, pending_expect, pending_since, queue, waiting_ack
         if pending is not None:
             try:
-                pending.sendall(msg)
+                if msg:
+                    pending.sendall(msg)
             except OSError:
                 pass
             try:
@@ -373,8 +438,29 @@ def cmd_listen(port: str, baud: int, log_file: Path | None) -> int:
                 pass
         pending = None
         pending_expect = None
+        pending_since = None
         queue = []
         waiting_ack = None
+
+    def pending_dead() -> bool:
+        """True if the waiting client closed (or is unreadable-error)."""
+        if pending is None:
+            return False
+        try:
+            r, _, x = select.select([pending], [], [pending], 0)
+        except (OSError, ValueError):
+            return True
+        if x:
+            return True
+        if r:
+            try:
+                peek = pending.recv(1, socket.MSG_PEEK)
+            except (BlockingIOError, InterruptedError):
+                return False
+            except OSError:
+                return True
+            return peek == b""
+        return False
 
     def reconnect_serial() -> None:
         """Close dead CDC handle and wait until port opens again. One log line."""
@@ -412,6 +498,19 @@ def cmd_listen(port: str, baud: int, log_file: Path | None) -> int:
 
     try:
         while True:
+            # Drop stuck pending when client disconnects or times out — otherwise
+            # every later read/write gets STATUS FAIL busy (PG2 batch regressions).
+            if pending is not None:
+                if pending_dead():
+                    tee.write("LOG pending client gone — clear busy")
+                    fail_pending(b"")
+                elif (
+                    pending_since is not None
+                    and (time.monotonic() - pending_since) > PENDING_TIMEOUT_S
+                ):
+                    tee.write("LOG pending timeout — clear busy")
+                    fail_pending(b"STATUS FAIL timeout\n")
+
             try:
                 rlist = [ser.fileno(), srv.fileno()]
                 readable, _, _ = select.select(rlist, [], [], 0.2)
@@ -464,6 +563,7 @@ def cmd_listen(port: str, baud: int, log_file: Path | None) -> int:
                     continue
 
                 pending = conn
+                pending_since = time.monotonic()
                 last = cmds[-1].upper()
                 if last == "MODE WRITE":
                     pending_expect = EXPECT_MODE_WRITE
@@ -512,9 +612,13 @@ def cmd_listen(port: str, baud: int, log_file: Path | None) -> int:
                                     )
                                 except OSError:
                                     pass
-                                pending.close()
+                                try:
+                                    pending.close()
+                                except OSError:
+                                    pass
                                 pending = None
                                 pending_expect = None
+                                pending_since = None
                             elif pending_expect.lower() in low:
                                 try:
                                     pending.sendall(
@@ -522,9 +626,13 @@ def cmd_listen(port: str, baud: int, log_file: Path | None) -> int:
                                     )
                                 except OSError:
                                     pass
-                                pending.close()
+                                try:
+                                    pending.close()
+                                except OSError:
+                                    pass
                                 pending = None
                                 pending_expect = None
+                                pending_since = None
                         continue
 
                 if pending is not None and pending_expect is not None and not queue and waiting_ack is None:
@@ -535,9 +643,13 @@ def cmd_listen(port: str, baud: int, log_file: Path | None) -> int:
                             )
                         except OSError:
                             pass
-                        pending.close()
+                        try:
+                            pending.close()
+                        except OSError:
+                            pass
                         pending = None
                         pending_expect = None
+                        pending_since = None
                     elif line_failed(text):
                         fail_pending()
     except KeyboardInterrupt:
