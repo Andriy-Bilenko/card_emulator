@@ -9,6 +9,10 @@
 """Collis CardImage (Type A / Kind A) → T6P5 binary profile for card emulator PICC player.
 
 Strict: no invented AIP/AFL/IAD/AC. Missing required data → ValueError.
+ApplicationLabel may be omitted → DEFAULT_APPLICATION_LABEL.
+LanguagePreference may be omitted → DEFAULT_LANGUAGE_PREFERENCE ("en").
+ApplicationPriorityIndicator: single-AID may omit → DEFAULT_APPLICATION_PRIORITY
+(01); multi-AID/Combo must supply 87 on every Application.
 """
 
 # Used by configurer.py and scripts/ (resign, catalog, cam_autopsy, …).
@@ -48,6 +52,15 @@ MAX_ICC = 256
 MAX_IAD = 48
 MAX_TRACK2 = 20
 MAX_PDOL = 64
+
+# Optional ApplicationLabel (50): distinctive default so missing kit labels are
+# obvious on receipt/PPSE (not a silent "APP").
+DEFAULT_APPLICATION_LABEL = b"4PPL1C4T10N L4B3L"
+# Optional LanguagePreference (5F2D): ISO 639 "en" when CardImage omits it.
+DEFAULT_LANGUAGE_PREFERENCE = b"en"
+# ApplicationPriorityIndicator (87): default for single-AID images only.
+# Multi-AID / Combo must supply 87 on every Application (Book B ordering).
+DEFAULT_APPLICATION_PRIORITY = b"\x01"
 MAX_NAME = 26
 MAX_CARD_AUTH = 16
 
@@ -645,13 +658,18 @@ _AMEX_PPSE_AIDS = (
 
 def build_ppse(apps: List[AppProfile]) -> bytes:
     entries = bytearray()
+    multi = len(apps) > 1
     for a in apps:
-        # DOCS-PURE: PPSE entry uses app label/prio from CardImage (required at parse).
-        # Was: `or b"APP"` / `or b"\x01"` invents for incomplete apps.
-        label = a.label
+        # Label optional; priority required for multi-AID, else default 01.
+        label = a.label or DEFAULT_APPLICATION_LABEL
         prio = a.prio
-        if not label or not prio:
-            raise ValueError("PPSE needs ApplicationLabel (50) and priority (87)")
+        if not prio:
+            if multi:
+                raise ValueError(
+                    "PPSE multi-AID needs ApplicationPriorityIndicator (87) "
+                    "on every application"
+                )
+            prio = DEFAULT_APPLICATION_PRIORITY
         aids = [a.aid]
         # Only advertise AIDs we can SELECT (extra PPSE AIDs → 6A82 then abort).
         # Pin matches long Expresspay AIDs via PPSE directory + ASI.
@@ -842,7 +860,7 @@ def _pan_from_track2(track2: bytes) -> bytes:
     return bytes.fromhex(pan_digits)
 
 
-def parse_one_app(app: ET.Element) -> AppProfile:
+def parse_one_app(app: ET.Element, *, require_prio: bool = False) -> AppProfile:
     aid = parse_hex(find_text(app, "AID"))
     if not aid:
         raise ValueError("Application missing AID")
@@ -883,23 +901,22 @@ def parse_one_app(app: ET.Element) -> AppProfile:
     if not aip:
         raise ValueError(f"AID={aid.hex().upper()}: missing AIP (will not invent)")
 
-    # DOCS-PURE: FCI 50/87/5F2D from CardImage only (no invent APP/01/en).
-    # Was: `or b"APP"` / `or b"\x01"` / `or b"en"` so incomplete Collis FCI
-    # still built. Useful for kits omitting label/prio/lang; Book 3 FCI is
-    # personalized — missing → refuse pack.
+    # Label / language optional with defaults. Priority: required for multi-AID
+    # (require_prio); single-AID defaults to DEFAULT_APPLICATION_PRIORITY.
     label = vals.get(0x50) or named.get("ApplicationLabel") or b""
     prio = vals.get(0x87) or named.get("ApplicationPriorityIndicator") or b""
     lang = vals.get(0x5F2D) or named.get("LanguagePreference") or b""
     if not label:
-        raise ValueError(f"AID={aid.hex().upper()}: missing ApplicationLabel (50)")
+        label = DEFAULT_APPLICATION_LABEL
     if not prio:
-        raise ValueError(
-            f"AID={aid.hex().upper()}: missing ApplicationPriorityIndicator (87)"
-        )
+        if require_prio:
+            raise ValueError(
+                f"AID={aid.hex().upper()}: multi-AID CardImage requires "
+                "ApplicationPriorityIndicator (87) on every Application"
+            )
+        prio = DEFAULT_APPLICATION_PRIORITY
     if not lang:
-        raise ValueError(
-            f"AID={aid.hex().upper()}: missing LanguagePreference (5F2D)"
-        )
+        lang = DEFAULT_LANGUAGE_PREFERENCE
 
     # Ensure PDOL reaches FCI template builder when present
     pdol = vals.get(0x9F38) or named.get("PDOL", b"")
@@ -1281,7 +1298,10 @@ def parse_cardimage(path: Path) -> Profile:
     if len(app_els) > MAX_APPS:
         raise ValueError(f"apps {len(app_els)} > {MAX_APPS} (will not drop extras)")
 
-    apps: List[AppProfile] = [parse_one_app(el) for el in app_els]
+    multi = len(app_els) > 1
+    apps: List[AppProfile] = [
+        parse_one_app(el, require_prio=multi) for el in app_els
+    ]
 
     def prio_key(a: AppProfile) -> int:
         # EMV Book B 4.3.2 (tag 87): 0 = no priority assigned -> sorts last;

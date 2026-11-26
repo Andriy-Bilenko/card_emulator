@@ -12,8 +12,10 @@ This folder is the product. Do not treat sibling `card_emulator*` trees or the w
 | [docs/04_SUPPORT_MATRIX.md](docs/04_SUPPORT_MATRIX.md) | image × reader status |
 | [docs/05_FULL_SOLUTION.md](docs/05_FULL_SOLUTION.md) | what FULL means for the 15 |
 | [docs/06_ANDROID.md](docs/06_ANDROID.md) | Android DESIGNED / UNVERIFIED + test plan |
-| [kit/](kit/) | Curated images + per-image recipes |
+| [card_images/](card_images/) | Curated Kind-A images (K2–K7) |
+| [test/](test/) | C++ gtest + Python pytest harness |
 | [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md) | v1 checklist |
+| [docs/14_CARDIMAGE_REQUIREMENTS.md](docs/14_CARDIMAGE_REQUIREMENTS.md) | Strict parser CardImage requirements (why mandatory) |
 
 ## Hardware
 
@@ -80,8 +82,8 @@ pkill -f 'configurer.py listen'; rm -f /tmp/test6_ttyACM0.sock
 $PY configurer.py listen --port "$PORT"
 
 # Terminal B — parse → load → emulate
-XML=kit/images/K2_Mastercard/MC_lab_resign_CDA.xml   # proven Transaction OK on Pin Gen2
-# or: XML=kit/images/K2_Mastercard/MC_CDA_ARQC_online.xml
+XML=card_images/K2_Mastercard/MC_lab_resign_CDA.xml   # proven Transaction OK on Pin Gen2
+# or: XML=card_images/K2_Mastercard/MC_CDA_ARQC_online.xml
 $PY configurer.py parse --xml "$XML"
 $PY configurer.py read  --port "$PORT" --xml "$XML"   # wait for STATUS OK profile_ok
 $PY configurer.py write --port "$PORT"                # wait for STATUS OK mode=write
@@ -92,11 +94,19 @@ Visa NonODA (also Transaction OK on Pin Gen2):
 
 ```bash
 $PY configurer.py read --port "$PORT" --xml \
-  kit/images/K3_Visa/Visa_plastic_Raif_debit_NonODA.xml
+  card_images/K3_Visa/Visa_plastic_Raif_debit_NonODA.xml
 $PY configurer.py write --port "$PORT"
 ```
 
-Kit list: [kit/README.md](kit/README.md). Matrix: [logs/matrix_pg2/LIVE_APPROVE_REPORT.md](logs/matrix_pg2/LIVE_APPROVE_REPORT.md).
+Images: [card_images/](card_images/). Matrix: [logs/matrix_pg2/LIVE_APPROVE_REPORT.md](logs/matrix_pg2/LIVE_APPROVE_REPORT.md).
+
+Host/unit tests:
+
+```bash
+./test/run_tests.sh          # C++ + Python
+./test/run_tests.sh --cpp
+./test/run_tests.sh --py
+```
 
 ## Inventory helper (read-only over `../card_images/`)
 

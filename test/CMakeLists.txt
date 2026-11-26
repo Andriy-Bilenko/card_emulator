@@ -74,7 +74,7 @@ add_library(ce_host_stubs STATIC
 foreach(t ce_engine ce_host_stubs)
   target_compile_features(${t} PUBLIC cxx_std_17)
   target_compile_definitions(${t} PUBLIC CE_HOST_TEST ARDUINO=100)
-  # host/ first so <Arduino.h>, <Adafruit_PN532.h>, "nfc_stub.h" resolve here
+  # test/ first so <Arduino.h>, <Adafruit_PN532.h>, "nfc_stub.h" resolve here
   target_include_directories(${t} PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${PIVOT_DIR})
@@ -88,7 +88,7 @@ if(CE_COVERAGE)
 endif()
 
 # --------------------------------------------------------------------- tests
-# Packed T6P5 blobs from kit/images/**/*.xml (python card_image_parse.py) so the
+# Packed T6P5 blobs from card_images/**/*.xml (python card_image_parse.py) so the
 # C++ engine is also exercised against the real card images.
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 if(EXISTS ${PIVOT_DIR}/.venv/bin/python)
@@ -97,19 +97,20 @@ else()
   set(CE_PYTHON ${Python3_EXECUTABLE})
 endif()
 set(CE_BLOB_DIR ${CMAKE_CURRENT_BINARY_DIR}/blobs)
-file(GLOB_RECURSE CE_KIT_XML CONFIGURE_DEPENDS ${PIVOT_DIR}/kit/images/*.xml)
+file(GLOB_RECURSE CE_KIT_XML CONFIGURE_DEPENDS ${PIVOT_DIR}/card_images/*.xml)
 add_custom_command(
   OUTPUT ${CE_BLOB_DIR}/.stamp
   COMMAND ${CE_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/pack_images.py
-          ${PIVOT_DIR}/kit/images ${CE_BLOB_DIR}
+          ${PIVOT_DIR}/card_images ${CE_BLOB_DIR}
   COMMAND ${CMAKE_COMMAND} -E touch ${CE_BLOB_DIR}/.stamp
   DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/pack_images.py
           ${PIVOT_DIR}/card_image_parse.py ${CE_KIT_XML}
-  COMMENT "Packing kit/images/**/*.xml into T6P5 blobs")
+  COMMENT "Packing card_images/**/*.xml into T6P5 blobs")
 add_custom_target(ce_blobs DEPENDS ${CE_BLOB_DIR}/.stamp)
 
 enable_testing()
-file(GLOB CE_TEST_SRC CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cpp)
+# Flattened layout: gtest sources are test_*.cpp next to stubs (*_stub.cpp).
+file(GLOB CE_TEST_SRC CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/test_*.cpp)
 add_executable(ce_host_tests ${CE_TEST_SRC})
 target_link_libraries(ce_host_tests PRIVATE ce_engine GTest::gtest_main)
 target_compile_definitions(ce_host_tests PRIVATE

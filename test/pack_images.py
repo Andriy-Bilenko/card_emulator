@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pack kit/images/**/*.xml into T6P5 blobs for the C++ host tests.
+"""Pack card_images/**/*.xml into T6P5 blobs for the C++ host tests.
 
 usage: pack_images.py <images_dir> <out_dir>
 Writes <out_dir>/<stem>.bin for every image that parses (strict parser: images

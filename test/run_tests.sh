@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Host test harness for card_emulator_pivot.
+# Unified test harness for card_emulator_pivot (C++ gtest + Python pytest).
 #
-#   host/run_tests.sh              # C++ (gtest + gcov gate) and Python (pytest + cov gate)
-#   host/run_tests.sh --cpp        # C++ only
-#   host/run_tests.sh --py         # Python only
+#   test/run_tests.sh              # C++ (gtest + gcov gate) and Python (pytest + cov gate)
+#   test/run_tests.sh --cpp        # C++ only
+#   test/run_tests.sh --py         # Python only
 #
 # Env:
 #   CE_CPP_COV_MIN  line-coverage gate for ce_emulate/ce_profile/ce_isodep (default 100)
 #   CE_PY_COV_MIN   line-coverage gate for card_image_parse.py            (default 100)
-#   CE_BUILD_DIR    CMake build dir (default host/build)
+#   CE_BUILD_DIR    CMake build dir (default test/build)
 #   CE_HOST_SYSTEM_MBEDTLS=ON  use system mbedTLS >= 3.x instead of the fetched 3.6
 #   CE_HOST_LOG=1   print engine LOG lines to stderr while testing
 #
@@ -76,7 +76,7 @@ run_py() {
   if [ ! -x .venv/bin/pytest ] || ! .venv/bin/python -c 'import pytest_cov' 2>/dev/null; then
     .venv/bin/pip install -q pytest pytest-cov
   fi
-  .venv/bin/pytest tests/ --cov=card_image_parse --cov-report=term-missing \
+  .venv/bin/pytest test/ --cov=card_image_parse --cov-report=term-missing \
     --cov-fail-under="$PY_MIN"
 }
 
