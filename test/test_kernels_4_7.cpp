@@ -247,6 +247,83 @@ TEST(Kernel6Discover, LiveGpoUsesImageIad) {
 	EXPECT_NE(Bytes(iad.end() - 4, iad.end()), Bytes(4, 0x22));
 }
 
+TEST(Kernel6Discover, LiveGpoAppendsGpoExtras) {
+	/* Opaque GpoExtras (e.g. DF3F) appended after Fig 3-9 / Fig 3-10 tags. */
+	resetAll();
+	CeProfile* p = newProfile();
+	ASSERT_TRUE(loadKitBlob("Discover_Card03", p));
+	CeApp* a = &p->apps[0];
+	Bytes extra = H(
+		"DF3F72"
+		"0102030405060708090A0B0C0D0E0F10"
+		"1112131415161718191A1B1C1D1E1F20"
+		"2122232425262728292A2B2C2D2E2F30"
+		"3132333435363738393A3B3C3D3E3F40"
+		"4142434445464748494A4B4C4D4E4F50"
+		"5152535455565758595A5B5C5D5E5F60"
+		"6162636465666768696A6B6C6D6E6F70"
+		"7172");
+	ASSERT_EQ(extra.size(), 117u);
+	ASSERT_LE(extra.size(), (size_t)CE_MAX_GPO_EXTRA);
+	memcpy(a->gpoExtra, extra.data(), extra.size());
+	a->gpoExtraLen = (uint8_t)extra.size();
+	ASSERT_EQ(apdu(p, selectAid(*a)).sw(), 0x9000);
+	Rapdu g = apdu(p, gpoEmpty());
+	ASSERT_EQ(g.sw(), 0x9000);
+	Bytes df3f;
+	ASSERT_TRUE(tlvGet(g.v, 0xDF3F, &df3f));
+	ASSERT_EQ(df3f.size(), 0x72u);
+	EXPECT_EQ(df3f.front(), 0x01);
+	EXPECT_EQ(df3f.back(), 0x72);
+	EXPECT_TRUE(tlvGet(g.v, 0x9F71));
+	EXPECT_TRUE(tlvGet(g.v, 0x57));
+}
+
+TEST(Kernel6Discover, Test2DciDf3fKindaLiveGpo) {
+	/* TEST2 Kind-A from DCI_DF3F_v4: EMV AFL + GpoExtras DF3F b114. */
+	resetAll();
+	CeProfile* p = newProfile();
+	ASSERT_TRUE(loadKitBlob("DCI_DF3F_v4_kinda", p));
+	CeApp* a = &p->apps[0];
+	EXPECT_EQ(a->gpoExtraLen, 117);
+	EXPECT_EQ(a->gpoExtra[0], 0xDF);
+	EXPECT_EQ(a->gpoExtra[1], 0x3F);
+	ASSERT_EQ(apdu(p, selectAid(*a)).sw(), 0x9000);
+	Rapdu g = apdu(p, gpoEmpty());
+	ASSERT_EQ(g.sw(), 0x9000);
+	Bytes df3f;
+	ASSERT_TRUE(tlvGet(g.v, 0xDF3F, &df3f));
+	ASSERT_EQ(df3f.size(), 0x72u);
+	EXPECT_EQ(df3f.front(), 0x01);
+	EXPECT_EQ(df3f.back(), 0x72);
+	EXPECT_TRUE(tlvGet(g.v, 0x94)); /* EMV AFL path */
+	EXPECT_TRUE(tlvGet(g.v, 0x9F26));
+	EXPECT_FALSE(tlvGet(g.v, 0x57));
+}
+
+TEST(Kernel6Discover, Test2DciNoDf3fKindaLiveGpo) {
+	resetAll();
+	CeProfile* p = newProfile();
+	ASSERT_TRUE(loadKitBlob("DCI_NO_DF3F_v4_kinda", p));
+	CeApp* a = &p->apps[0];
+	EXPECT_EQ(a->gpoExtraLen, 0);
+	ASSERT_EQ(apdu(p, selectAid(*a)).sw(), 0x9000);
+	Rapdu g = apdu(p, gpoEmpty());
+	ASSERT_EQ(g.sw(), 0x9000);
+	EXPECT_FALSE(tlvGet(g.v, 0xDF3F));
+	EXPECT_TRUE(tlvGet(g.v, 0x9F71));
+}
+
+TEST(Kernel6Discover, LiveGpoExtrasOverflowRefuses) {
+	resetAll();
+	CeProfile* p = newProfile();
+	ASSERT_TRUE(loadKitBlob("Discover_Card03", p));
+	CeApp* a = &p->apps[0];
+	a->gpoExtraLen = 255; /* intentional lie past CE_MAX_GPO_EXTRA */
+	ASSERT_EQ(apdu(p, selectAid(*a)).sw(), 0x9000);
+	EXPECT_EQ(apdu(p, gpoEmpty()).sw(), 0x6985);
+}
+
 TEST(Kernel6Discover, LiveGpoFailsWithoutTrack2) {
 	resetAll();
 	CeProfile* p = newProfile();

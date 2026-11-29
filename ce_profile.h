@@ -9,11 +9,12 @@
 #include <stdint.h>
 
 #define CE_PROF_MAGIC 0x35503654u
-#define CE_PROF_VERSION 7 /* packs v7; unpack also accepts v6 MC blobs */
+#define CE_PROF_VERSION 8 /* packs v8; unpack accepts v6..v8 */
 #define CE_PROF_VERSION_MIN 6
 #define CE_MAX_AID 16		 // up to 16 bytes
 #define CE_MAX_FCI 200		 // bytes
 #define CE_MAX_GPO 100		 // stored static GPO (MC); Visa builds live
+#define CE_MAX_GPO_EXTRA 160 /* opaque live-GPO TLV bag (e.g. DF3F b114) */
 #define CE_MAX_APPS 5		 // count of apps
 #define CE_MAX_SHARED_REC 8	 // up to 8 PSE “shared” EF records
 #define CE_MAX_APP_REC 72	 // AFL + blind SFI scan (Oshchad-class dumps)
@@ -104,6 +105,9 @@ struct CeApp {
 	uint8_t aflOda[16];
 	uint8_t cardAuthLen;
 	uint8_t cardAuth[CE_MAX_CARD_AUTH];
+	/* v8: opaque BER-TLV appended after live GPO mandatory tags */
+	uint8_t gpoExtraLen;
+	uint8_t gpoExtra[CE_MAX_GPO_EXTRA];
 };
 
 // one bank card

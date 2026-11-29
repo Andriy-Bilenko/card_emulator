@@ -97,8 +97,10 @@ TEST_F(Profile, CurApp) {
 	EXPECT_EQ(ceProfileCurApp(p), &p->apps[0]);
 }
 
-TEST_F(Profile, UnpackFullV7ThenSaveIsByteIdentical) {
+TEST_F(Profile, UnpackFullV8ThenSaveIsByteIdentical) {
 	BlobSpec s = fullSpec();
+	s.apps[0].gpoExtra = H("DF3F0401020304");
+	s.apps[1].gpoExtra = H("DF3F0401020304");
 	Bytes in = buildBlob(s);
 	CeProfile* p = prof();
 	ASSERT_TRUE(unpack(in, p));
@@ -117,6 +119,7 @@ TEST_F(Profile, UnpackFullV7ThenSaveIsByteIdentical) {
 	EXPECT_EQ(a.aipOdaLen, 2);
 	EXPECT_EQ(a.aflOdaLen, 4);
 	EXPECT_EQ(a.cardAuthLen, 7);
+	EXPECT_EQ(a.gpoExtraLen, 7);
 	EXPECT_EQ(a.cvn, 0x10);
 	EXPECT_EQ(a.dki, 1);
 	EXPECT_EQ(a.numRecords, 2);
@@ -129,6 +132,18 @@ TEST_F(Profile, UnpackFullV7ThenSaveIsByteIdentical) {
 	ASSERT_TRUE(ceProfileLoad(q));
 	EXPECT_EQ(q->numApps, 2);
 	EXPECT_EQ(memcmp(q->apps[1].aid, p->apps[1].aid, 7), 0);
+	EXPECT_EQ(q->apps[0].gpoExtraLen, 7);
+}
+
+TEST_F(Profile, UnpackV7HasNoGpoExtra) {
+	BlobSpec s = fullSpec();
+	s.version = 7;
+	CeProfile* p = prof();
+	ASSERT_TRUE(unpack(buildBlob(s), p));
+	EXPECT_EQ(p->version, 7);
+	EXPECT_EQ(p->apps[0].gpoExtraLen, 0);
+	ASSERT_TRUE(ceProfileSave(p));
+	EXPECT_EQ(savedBlob()[4], CE_PROF_VERSION);
 }
 
 TEST_F(Profile, UnpackV6HasNoTrailer) {
@@ -142,7 +157,7 @@ TEST_F(Profile, UnpackV6HasNoTrailer) {
 	EXPECT_EQ(p->version, 6);
 	EXPECT_EQ(p->apps[0].track2Len, 0);
 	EXPECT_EQ(p->apps[0].cvn, 0);
-	// a v6 blob upgrades to v7 on save, and still loads
+	/* a v6 blob upgrades to current CE_PROF_VERSION on save */
 	ASSERT_TRUE(ceProfileSave(p));
 	EXPECT_EQ(savedBlob()[4], CE_PROF_VERSION);
 }
@@ -342,15 +357,19 @@ CeProfile* withRemainingBeforePan(size_t remaining) {
 
 TEST_F(Profile, SaveSizeLimitsExactFitAndOverflow) {
 	// Total required after the pan blob, if nothing is truncated (no ICC):
-	// pan(1+10) + fixed + icc-empty(3) + 3 empty blobs(3) + trailer(2+4+2+1+1+1)
+	// pan(1+10) + fixed + icc-empty(3) + track2/pdol/name lens(3) +
+	// v8 trailer (ctq2+ffi4+cvn+dki + 4 empty len bytes incl gpoExtra) = 12
 	CeProfile* p = withRemainingBeforePan(0);
-	size_t need = 11 + fixedAfterPan(&p->apps[0]) + 3 + 3 + 11;
+	size_t need = 11 + fixedAfterPan(&p->apps[0]) + 3 + 3 + 12;
 	// exact fit
 	p = withRemainingBeforePan(need);
 	EXPECT_TRUE(ceProfileSave(p));
 	EXPECT_EQ(savedBlob().size(), (size_t)CE_MAX_BLOB);
-	// one byte short at the very end: trailer size check
+	// one byte short: empty GpoExtras length byte fails packPutBlob
 	p = withRemainingBeforePan(need - 1);
+	EXPECT_FALSE(ceProfileSave(p));
+	// two bytes short: v7-style trailer size check (before GpoExtras) fails
+	p = withRemainingBeforePan(need - 2);
 	EXPECT_FALSE(ceProfileSave(p));
 }
 
@@ -404,10 +423,10 @@ TEST_F(Profile, SaveFailsWhenSecondAppStartsAtCap) {
 	addApp(p, H("A0000000031010"));
 	CeApp* a = &p->apps[0];
 	size_t base = baseBeforeRecs(p);
-	// app0 content after records: pan(1)+fixed+3+3+trailer(11)
+	// app0 content after records: pan(1)+fixed+3+3+trailer(12 v8)
 	a->panLen = 0;
 	a->cdol1Len = a->cdol2Len = a->iadLen = 0;
-	size_t tail = 1 + fixedAfterPan(a) + 3 + 3 + 11;
+	size_t tail = 1 + fixedAfterPan(a) + 3 + 3 + 12;
 	setRecBytes(a, CE_MAX_BLOB - base - tail);
 	EXPECT_FALSE(ceProfileSave(p));  // app1 flags byte has no room
 }

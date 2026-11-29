@@ -517,6 +517,11 @@ def test_err_gpo_too_long(tmp_path):
     reject(tmp_path, card(app(afl=hexs(100))), "GPO len")
 
 
+def test_err_gpo_extras_too_long(tmp_path):
+    data = T2 + "<GpoExtras>%s</GpoExtras>" % hexs(cip.MAX_GPO_EXTRA + 1)
+    reject(tmp_path, card(app(data=data)), "GpoExtras len")
+
+
 def test_err_fci_too_long(tmp_path):
     data = "<ApplicationLabel>%s</ApplicationLabel>" % hexs(120)
     reject(tmp_path, card(app(data=data)), "FCI len")

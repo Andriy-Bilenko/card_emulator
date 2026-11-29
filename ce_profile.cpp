@@ -349,6 +349,11 @@ bool ceProfileUnpack(const uint8_t* blob, size_t len, CeProfile* out) {
 			if (!takeBlob(&p, &left, a->cardAuth, &a->cardAuthLen,
 						  CE_MAX_CARD_AUTH))
 				return false;
+			if (ver >= 8) {
+				if (!takeBlob(&p, &left, a->gpoExtra, &a->gpoExtraLen,
+							  CE_MAX_GPO_EXTRA))
+					return false;
+			}
 		}
 	}
 	if (totalRec > CE_MAX_RECORDS_TOTAL) return false;
@@ -443,6 +448,9 @@ bool ceProfileSave(const CeProfile* p) {
 		blob[n++] = a->cardAuthLen;
 		memcpy(blob + n, a->cardAuth, a->cardAuthLen);
 		n += a->cardAuthLen;
+		/* v8 GpoExtras (opaque live-GPO TLV bag) */
+		if (!packPutBlob(blob, &n, sizeof(blob), a->gpoExtra, a->gpoExtraLen))
+			return false;
 	}
 
 #ifdef CE_HOST_TEST

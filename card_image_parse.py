@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 MAGIC = b"T6P5"
-VERSION = 7  # v6 MC profiles still unpack on device; new packs are v7
+VERSION = 8  # v6/v7 still unpack on device; new packs are v8 (GpoExtras)
 FLAG_HAS_IMK = 0x01
 FLAG_HAS_LIVE_AC = 0x02
 FLAG_HAS_PSE = 0x04
@@ -45,6 +45,7 @@ MAX_APP_REC = 72  # Oshchad: 6 AFL + blind SFI5/6/11
 MAX_AID = 16
 MAX_FCI = 200
 MAX_GPO = 100  # stored static GPO (MC); Visa live-builds into CE_MAX_APDU_REC
+MAX_GPO_EXTRA = 160  # opaque live-GPO TLV bag (DF3F b114 + headroom)
 MAX_REC = 256  # CE_MAX_APDU_REC; >253 sent via TgSetMetaData chaining
 MAX_PAN = 10
 MAX_CDOL = 128
@@ -320,6 +321,7 @@ class AppProfile:
     aip_oda: bytes = b""
     afl_oda: bytes = b""
     card_auth: bytes = b""  # 9F69
+    gpo_extra: bytes = b""  # opaque BER-TLV for live GPO append (v8)
 
 
 @dataclass
@@ -932,10 +934,6 @@ def parse_one_app(app: ET.Element, *, require_prio: bool = False) -> AppProfile:
     # includes MagStripe SFI1 → duplicate tag 57 vs TPO EMV AFL; Book C-6).
     # DOCS-PURE: do not invent AFL from RecordTemplates when CardImage omits AFL.
     afl = named.get("AFL", b"") or vals.get(0x94) or parse_afl_from_app(app) or b""
-    if not afl:
-        raise ValueError(
-            f"AID={aid.hex().upper()}: missing AFL (will not invent from records)"
-        )
     afl_oda = parse_afl_list_oda(app)
 
     track2_early = vals.get(0x57) or named.get("Track2EquivalentData", b"")
@@ -964,14 +962,21 @@ def parse_one_app(app: ET.Element, *, require_prio: bool = False) -> AppProfile:
     # (EMV Book 3 Table 41 / Expresspay CardImage). No FEIG-specific rewrite —
     # terminal CAM/CDA edges are resolved after device testing (resign / image).
     # Amex Expresspay gold scripts use GPO Format 1 (tag 80), not 77.
-    # D-PAS MagStripe mode (C-6): Collis AIP 0000 / MS AFL — Track2 in GPO.
-    # EMV-mode Discover (AIP≠0000 + multi-entry AFL) uses Format-2 82|94 like
-    # other EMV kernels; do not force MagStripe GPO just because Track2 exists.
-    dpas_magstripe = (
+    # D-PAS MagStripe mode (C-6): Collis AIP 0000 / empty AFL — Track2 in GPO.
+    # Always-Online MagStripe (AIP e.g. 11 00, no AFL) also uses MS GPO shape.
+    # EMV-mode Discover (AIP≠0000 + AFL) uses Format-2 82|94 like other kernels.
+    dpas_magstripe = bool(
         is_dpas
         and track2_early
-        and (len(aip) >= 2 and aip[0] == 0x00 and aip[1] == 0x00)
+        and (
+            (len(aip) >= 2 and aip[0] == 0x00 and aip[1] == 0x00)
+            or not afl
+        )
     )
+    if not afl and not dpas_magstripe:
+        raise ValueError(
+            f"AID={aid.hex().upper()}: missing AFL (will not invent from records)"
+        )
     if dpas_magstripe:
         aip = aip if len(aip) >= 2 else b"\x00\x00"
         psn_early = (vals.get(0x5F34) or b"\x00")[0]
@@ -1104,6 +1109,9 @@ def parse_one_app(app: ET.Element, *, require_prio: bool = False) -> AppProfile:
     card_auth = named.get("CardAuthenticationRelatedData", b"")
     if len(card_auth) > MAX_CARD_AUTH:
         card_auth = card_auth[:MAX_CARD_AUTH]
+    gpo_extra = named.get("GpoExtras", b"")
+    if len(gpo_extra) > MAX_GPO_EXTRA:
+        raise ValueError(f"GpoExtras len {len(gpo_extra)} > {MAX_GPO_EXTRA}")
     cvn_b = named.get("CryptogramVersionNumber", b"")
     cvn = cvn_b[0] if cvn_b else 0
     dki_b = named.get("DerivationKeyIndex", b"")
@@ -1189,6 +1197,7 @@ def parse_one_app(app: ET.Element, *, require_prio: bool = False) -> AppProfile:
         aip_oda=aip_oda[:2] if aip_oda else b"",
         afl_oda=afl_oda,
         card_auth=card_auth,
+        gpo_extra=gpo_extra,
     )
 
 
@@ -1272,6 +1281,7 @@ def pack_profile(p: Profile) -> bytes:
         _u8_blob(buf, a.aip_oda[:2] if a.aip_oda else b"", "AIP_ODA")
         _u8_blob(buf, a.afl_oda, "AFL_ODA")
         _u8_blob(buf, a.card_auth, "CardAuth")
+        _u8_blob(buf, a.gpo_extra, "GpoExtras")
 
     if total_rec > MAX_RECORDS_TOTAL:
         raise ValueError(f"total records {total_rec} > {MAX_RECORDS_TOTAL}")

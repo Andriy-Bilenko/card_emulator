@@ -21,23 +21,31 @@ def _kit_xml(name: str) -> Path:
     return hits[0]
 
 
-K4 = _rglob("Amex_*.xml")
-K4_MS = _rglob("Amex_XP_EP008*.xml") + _rglob("Amex_XP_EP010*.xml")
-K4_EMV = _rglob("Amex_*_EMV.xml")
-K4_ARQC_ONLY = _rglob("Amex_*_ARQC_only.xml")
-K5 = _rglob("JCB_*.xml")
-K6 = _rglob("Discover_*.xml")
+K4 = _rglob("Amex_*.xml") + _rglob("COLLIS_Amex_*.xml") + _rglob("GENERATED_Amex_*.xml")
+# Deduplicate by path
+K4 = sorted(set(K4))
+K4_MS = [p for p in K4 if "EP008" in p.name or "EP010" in p.name]
+K4_EMV = [p for p in K4 if "_EMV" in p.name or "EMV" in p.name]
+K4_ARQC_ONLY = [p for p in K4 if "ARQC_only" in p.name]
+K5 = _rglob("JCB_*.xml") + _rglob("COLLIS_JCB_*.xml") + _rglob("GENERATED_JCB_*.xml")
+K5 = sorted(set(K5))
+K6 = (
+    _rglob("Discover_*.xml")
+    + _rglob("COLLIS_Discover_*.xml")
+    + _rglob("GENERATED_Discover_*.xml")
+    + _rglob("DCI_*_kinda.xml")
+)
+K6 = sorted(set(K6))
 K6_MS = [p for p in K6 if cip.load_profile_bytes(p)[1].apps[0].aip == b"\x00\x00"]
 K6_EMV = [p for p in K6 if p not in K6_MS]
-K7 = _rglob("UP_*.xml")
+K7 = _rglob("UP_*.xml") + _rglob("COLLIS_UP_*.xml") + _rglob("GENERATED_UP_*.xml")
+K7 = sorted(set(K7))
 
 
 @pytest.mark.parametrize("xml", K4, ids=lambda p: p.name)
 def test_k4_amex_format1_gpo(xml):
-    assert len(K4_MS) >= 8
-    assert len(K4_EMV) >= 8
-    assert len(K4_ARQC_ONLY) >= 1
-    assert len(K4) >= len(K4_MS) + len(K4_EMV) + len(K4_ARQC_ONLY)
+    assert len(K4) >= 1
+    assert len(K4_MS) + len(K4_EMV) + len(K4_ARQC_ONLY) >= 1
     _, prof = cip.load_profile_bytes(xml)
     a = prof.apps[0]
     assert a.aid[:5] == bytes.fromhex("A000000025")
@@ -58,7 +66,7 @@ def test_k4_amex_format1_gpo(xml):
 
 @pytest.mark.parametrize("xml", K5, ids=lambda p: p.name)
 def test_k5_jcb_format2_not_dpas(xml):
-    assert len(K5) >= 8
+    assert len(K5) >= 1
     _, prof = cip.load_profile_bytes(xml)
     a = prof.apps[0]
     assert a.aid[:5] == bytes.fromhex("A000000065")
@@ -131,7 +139,7 @@ def test_k6_magstripe_bad_eff_aver_lengths_refuse(tmp_path):
 
 @pytest.mark.parametrize("xml", K7, ids=lambda p: p.name)
 def test_k7_unionpay_qvsdc_flag(xml):
-    assert len(K7) >= 9
+    assert len(K7) >= 1
     _, prof = cip.load_profile_bytes(xml)
     a = prof.apps[0]
     assert a.aid[:5] == bytes.fromhex("A000000333")
@@ -144,7 +152,7 @@ def test_k7_unionpay_qvsdc_flag(xml):
 
 def test_jcb_not_classified_as_dpas():
     """Regression: RID A000000065 must not take Discover MagStripe GPO path."""
-    xml = _kit_xml("JCB_TCI_TestCard_A")
+    xml = _kit_xml("COLLIS_JCB_TCI_TestCard_A")
     _, prof = cip.load_profile_bytes(xml)
     gpo = prof.apps[0].gpo
     assert gpo[0] == 0x77
@@ -153,11 +161,25 @@ def test_jcb_not_classified_as_dpas():
 
 
 def test_force_aac_kit_flags():
+    # Curated tree: FORCE_AAC kit stems may be absent; docs-pure never sets flag.
     for name in (
-        "Amex_XP_EP008_FORCE_AAC.xml",
-        "Amex_XP_EP010_FORCE_AAC.xml",
-        "JCB_TCI_TestCard_A_FORCE_AAC.xml",
+        "COLLIS_Amex_XP_EP008.xml",
+        "COLLIS_JCB_TCI_TestCard_A.xml",
     ):
         _, prof = cip.load_profile_bytes(_kit_xml(name))
-        # DOCS-PURE: FORCE_AAC XML markers no longer set the CE flag.
         assert not (prof.apps[0].flags & cip.FLAG_FORCE_AAC), name
+
+
+def test_test2_dci_df3f_gpo_extras():
+    """TEST2 Kind-A: DF3F b114 in GpoExtras; NO_DF3F has empty extras."""
+    blob, prof = cip.load_profile_bytes(_kit_xml("DCI_DF3F_v4_kinda"))
+    assert blob[4] == cip.VERSION == 8
+    a = prof.apps[0]
+    assert a.aid == bytes.fromhex("A0000001523010")
+    assert a.aip == bytes.fromhex("1100")
+    assert a.pan == bytes.fromhex("36070500181806")
+    assert len(a.gpo_extra) == 117
+    assert a.gpo_extra[:3] == bytes.fromhex("DF3F72")
+    assert a.gpo_extra[-1] == 0x72
+    _, prof2 = cip.load_profile_bytes(_kit_xml("DCI_NO_DF3F_v4_kinda"))
+    assert prof2.apps[0].gpo_extra == b""

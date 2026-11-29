@@ -708,6 +708,13 @@ static bool buildDpasGpo(CeApp *a, uint8_t *out, uint8_t *outLen) {
     n = putTlv(inner, sizeof(inner), n, 0x5F25, eff, 3);
     n = putTlv(inner, sizeof(inner), n, 0x9F08, aver, 2);
   }
+  /* Image-driven extras (DF3F / future DFxx) — opaque append after mandatory. */
+  if (a->gpoExtraLen) {
+    if (n + a->gpoExtraLen > sizeof(inner))
+      return false;
+    memcpy(inner + n, a->gpoExtra, a->gpoExtraLen);
+    n += a->gpoExtraLen;
+  }
   if (n == 0 || n > sizeof(inner))
     return false; /* GCOVR_EXCL_LINE: DPAS inner overflow */
   size_t o = putTlvL(out, CE_MAX_APDU_REC, 0, 0x77, inner, n);

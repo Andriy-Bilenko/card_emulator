@@ -36,10 +36,11 @@ struct AppSpec {
 	Bytes ctq = H("3800"), ffi = H("20700000");
 	uint8_t cvn = 0x10, dki = 1;
 	Bytes aipOda, aflOda, cardAuth;
+	Bytes gpoExtra; /* v8 opaque live-GPO TLV bag */
 };
 
 struct BlobSpec {
-	uint8_t version = 7;
+	uint8_t version = 8;
 	uint8_t flags = 0;
 	uint32_t magic = CE_PROF_MAGIC;
 	Bytes ppse = H("6F00" "9000");
@@ -106,6 +107,8 @@ inline Bytes buildBlob(const BlobSpec& s) {
 			putBlob(o, a.aipOda);
 			putBlob(o, a.aflOda);
 			putBlob(o, a.cardAuth);
+			if (s.version >= 8)
+				putBlob(o, a.gpoExtra);
 		}
 	}
 	return o;
