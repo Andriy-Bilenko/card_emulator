@@ -242,10 +242,12 @@ TEST_F(Oshchad, AacTcArqcPolicies) {
 TEST_F(Oshchad, ArqcWithCdaUsesCdaIad) {
 	/* Without plastic CRM IAD, CDA still signs; 9F10 omitted. */
 	setRsaKey(a, 128);
+	ASSERT_TRUE(ceAppAddObj(a, 0xDF4B, CE_OBJ_GENAC, H("000100").data(), 3));
 	Rapdu r = genac(0x90, kCdolData);
 	ASSERT_EQ(r.sw(), 0x9000);
 	EXPECT_FALSE(tlvGet(r.v, 0x9F10));
 	EXPECT_TRUE(tlvGet(r.v, 0x9F4B));
+	EXPECT_EQ(tag(r, 0xDF4B), H("000100"));
 }
 
 TEST_F(Oshchad, AmountDetectionAcrossCdolShapes) {
@@ -268,4 +270,15 @@ TEST_F(Oshchad, AmountDetectionAcrossCdolShapes) {
 	setBlob(a->cdol1, &a->cdol1Len, H("9F02"));
 	EXPECT_EQ(tag(genac(0x40, nz), 0x9F27), H("40"));
 	EXPECT_EQ(tag(genac(0x40, H("000000000000")), 0x9F27), H("40"));
+}
+
+TEST_F(GenAc, ImageObjectsComeFromTheProfile) {
+	ASSERT_TRUE(ceAppAddObj(a, 0xDF4B, CE_OBJ_GENAC, H("000100").data(), 3));
+	ASSERT_TRUE(ceAppAddObj(a, 0x9F71, CE_OBJ_GENAC, H("3F0300").data(), 3));
+	ASSERT_TRUE(ceAppAddObj(a, 0xDF3F, CE_OBJ_GPO, H("01").data(), 1));
+	Rapdu r = genac(0x80, kCdolData);
+	ASSERT_EQ(r.sw(), 0x9000);
+	EXPECT_EQ(tag(r, 0xDF4B), H("000100"));
+	EXPECT_EQ(tag(r, 0x9F71), H("3F0300"));
+	EXPECT_FALSE(tlvGet(r.v, 0xDF3F));
 }

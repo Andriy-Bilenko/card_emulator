@@ -88,8 +88,19 @@ TEST_F(Core, UnknownInstructionsAnswer6D00) {
 	EXPECT_EQ(apdu(p, H("0084000008")).hex(), "6D00");
 	EXPECT_EQ(apdu(p, H("00820000")).hex(), "6D00");
 	EXPECT_EQ(apdu(p, H("00FF0000")).hex(), "6D00");
-	/* Book C-2 RRP INS EA — unsupported until CardImage declares RRP. */
+	/* Book C-2 RRP INS EA — 6D00 until the image says the card supports it. */
 	EXPECT_EQ(apdu(p, H("80EA000000")).hex(), "6D00");
+}
+
+TEST_F(Core, RelayResistanceAnswersOnlyWhenTheImageSaysSo) {
+	CeProfile* p = minimalProfile();
+	CeApp* a = &p->apps[0];
+	ASSERT_EQ(apdu(p, selectAid(*a)).sw(), 0x9000);
+	EXPECT_EQ(apdu(p, H("80EA000004A1B2C3D400")).hex(), "6D00");
+	a->rrp = 1;
+	EXPECT_EQ(apdu(p, H("80EA000000")).hex(), "6700");
+	/* Device entropy is the terminal entropy with each byte flipped. */
+	EXPECT_EQ(apdu(p, H("80EA000004A1B2C3D400")).hex(), "5E4D3C2B0000FFFF80009000");
 }
 
 // ----------------------------------------------------------------- static GPO

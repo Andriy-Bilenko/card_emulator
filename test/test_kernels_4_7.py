@@ -95,7 +95,8 @@ def test_k6_discover_msd_gpo(xml):
     assert b"\x94" not in a.gpo
     assert prof.ppse_source == "derived-discover"
     assert b"\x9f\x2a\x01\x06" in prof.ppse
-    assert len(a.ffi) >= 2
+    cpr = [o for o in a.objs if o[0] == 0x9F71 and o[1] == cip.WHERE_GPO]
+    assert len(cpr) == 1 and len(cpr[0][2]) == 2 and cpr[0][2] != b"\x00\x00"
 
 
 @pytest.mark.parametrize("xml", K6_EMV, ids=lambda p: p.name)
@@ -170,16 +171,31 @@ def test_force_aac_kit_flags():
         assert not (prof.apps[0].flags & cip.FLAG_FORCE_AAC), name
 
 
-def test_test2_dci_df3f_gpo_extras():
-    """TEST2 Kind-A: DF3F b114 in GpoExtras; NO_DF3F has empty extras."""
+def test_test2_dci_df3f_storage_data_element():
+    """TEST2 Kind-A: DF3F is one live-GPO object; the twin image has none."""
     blob, prof = cip.load_profile_bytes(_kit_xml("DCI_DF3F_v4_kinda"))
-    assert blob[4] == cip.VERSION == 8
+    assert blob[4] == cip.VERSION == 10
     a = prof.apps[0]
     assert a.aid == bytes.fromhex("A0000001523010")
     assert a.aip == bytes.fromhex("1100")
     assert a.pan == bytes.fromhex("36070500181806")
-    assert len(a.gpo_extra) == 117
-    assert a.gpo_extra[:3] == bytes.fromhex("DF3F72")
-    assert a.gpo_extra[-1] == 0x72
+    assert a.objs == [
+        (0xDF3F, cip.WHERE_GPO, bytes(range(1, 0x73))),
+        (0x9F71, cip.WHERE_GPO, bytes.fromhex("007F")),
+    ]
     _, prof2 = cip.load_profile_bytes(_kit_xml("DCI_NO_DF3F_v4_kinda"))
-    assert prof2.apps[0].gpo_extra == b""
+    assert prof2.apps[0].objs == [(0x9F71, cip.WHERE_GPO, bytes.fromhex("007F"))]
+
+
+def test_three_missing_bases_parse():
+    """On-device CVM, Amex mobile CVM, and Mastercard relay resistance."""
+    _, mc = cip.load_profile_bytes(_kit_xml("GENERATED_MC_MChip_on_device_CVM"))
+    a = mc.apps[0]
+    assert a.aip == bytes.fromhex("1A80")
+    assert (0xDF4B, cip.WHERE_GENAC, bytes.fromhex("000100")) in a.objs
+    assert a.rrp == 0
+    _, rrp = cip.load_profile_bytes(_kit_xml("GENERATED_MC_MChip_relay_resistance"))
+    assert rrp.apps[0].rrp == 1 and rrp.apps[0].aip == bytes.fromhex("1980")
+    _, ax = cip.load_profile_bytes(_kit_xml("GENERATED_Amex_XP_EP001_mobile_CVM"))
+    assert (0x9F71, cip.WHERE_GENAC, bytes.fromhex("3F0300")) in ax.apps[0].objs
+    assert ax.apps[0].aip == bytes.fromhex("1880")

@@ -319,6 +319,73 @@ static size_t putTlvL(uint8_t *dst, size_t cap, size_t o, uint16_t tag,
 //  *iadLen = 18;
 //}
 //
+
+/* First image value with this tag on this answer, or null. */
+static const uint8_t *objFind(const CeApp *a, uint16_t tag, uint8_t where,
+                              uint8_t *lenOut) {
+  for (uint8_t i = 0; i < a->objN; i++) {
+    if (a->objTag[i] != tag || (a->objWhere[i] & where) == 0)
+      continue;
+    *lenOut = a->objLen[i];
+    return a->objPool + a->objOff[i];
+  }
+  return nullptr;
+}
+
+/* True when `buf` (a list of TLV values, not wrapped) already contains `tag`. */
+static bool tagAlready(const uint8_t *buf, size_t n, uint16_t tag) {
+  size_t i = 0;
+  while (i < n) {
+    size_t tl = 1;
+    uint16_t t = buf[i];
+    if ((buf[i] & 0x1F) == 0x1F) {
+      if (i + 1 >= n)
+        return false; /* GCOVR_EXCL_LINE: builder writes whole tags */
+      t = (uint16_t)((buf[i] << 8) | buf[i + 1]);
+      tl = 2;
+    }
+    if (i + tl >= n)
+      return false; /* GCOVR_EXCL_LINE: builder writes a length byte */
+    uint8_t lb = buf[i + tl];
+    size_t vl, ll;
+    if (lb < 0x80) {
+      vl = lb;
+      ll = 1;
+    } else if (lb == 0x81 && i + tl + 1 < n) {
+      vl = buf[i + tl + 1];
+      ll = 2;
+    } else {
+      return false; /* GCOVR_EXCL_LINE: length form the builder does not write */
+    }
+    if (t == tag)
+      return true;
+    if (i + tl + ll + vl > n)
+      return false; /* GCOVR_EXCL_LINE: value stays inside the buffer */
+    i += tl + ll + vl;
+  }
+  return false;
+}
+
+/* Copy image objects into a live response. Tag and value come from the profile.
+ * A tag the builder already wrote stays where the builder put it. */
+static bool emitObjs(const CeApp *a, uint8_t where, uint8_t *buf, size_t cap,
+                     size_t *nIO) {
+  size_t n = *nIO;
+  for (uint8_t i = 0; i < a->objN; i++) {
+    if ((a->objWhere[i] & where) == 0)
+      continue;
+    if (tagAlready(buf, n, a->objTag[i]))
+      continue;
+    if ((size_t)a->objOff[i] + a->objLen[i] > CE_MAX_OBJ_POOL)
+      return false;
+    n = putTlv(buf, cap, n, a->objTag[i], a->objPool + a->objOff[i],
+               a->objLen[i]);
+    if (n > cap) return false;
+  }
+  *nIO = n;
+  return true;
+}
+
 /**
  * @brief Build GENERATE AC R-APDU (live AC, optional CDA 9F4B)
  *
@@ -404,10 +471,20 @@ static bool buildGenAc(CeApp *a, const uint8_t *cmd, uint8_t cmdLen,
   size_t co = 0;
   uint8_t atcB[2] = {(uint8_t)(atc >> 8), (uint8_t)(atc & 0xFF)};
   bool putAc = !wantCda || !(a->flags & CE_FLAG_HAS_ICC);
-  /* Book C-5 §3.8.3: 00=No CVM, 10=Signature, 20=Online PIN, 3x=CDCVM. */
+  /* Book C-5 §3.8.3: 00=No CVM, 10=Signature, 20=Online PIN, 3x=CDCVM.
+   * The file supplies the byte. Omitted means No CVM, which is what the
+   * current JCB images say by leaving the element out. */
   bool jcb = a->aidLen >= 5 && a->aid[0] == 0xA0 && a->aid[1] == 0x00 &&
              a->aid[2] == 0x00 && a->aid[3] == 0x00 && a->aid[4] == 0x65;
-  uint8_t cvs = 0x00; /* No CVM — matches Pin below ctlessCvmLimit */
+  uint8_t cvs = 0x00;
+  if (jcb) {
+    uint8_t cvsLen = 0;
+    const uint8_t *fromImg = objFind(a, 0x9F50, CE_OBJ_GENAC, &cvsLen);
+    if (fromImg && cvsLen == 1)
+      cvs = fromImg[0];
+    else if (fromImg)
+      return false;
+  }
   co = putTlv(clear, sizeof(clear), co, 0x9F27, &cid, 1);
   co = putTlv(clear, sizeof(clear), co, 0x9F36, atcB, 2);
   if (putAc)
@@ -418,6 +495,7 @@ static bool buildGenAc(CeApp *a, const uint8_t *cmd, uint8_t cmdLen,
     gOmitIad = true;
   if (jcb)
     co = putTlv(clear, sizeof(clear), co, 0x9F50, &cvs, 1);
+  if (!emitObjs(a, CE_OBJ_GENAC, clear, sizeof(clear), &co)) return false;
   if (co > sizeof(clear))
     return false; /* GCOVR_EXCL_LINE: clear[] overflow; CE_MAX_IAD keeps under 96 */
 
@@ -466,6 +544,8 @@ static bool buildGenAc(CeApp *a, const uint8_t *cmd, uint8_t cmdLen,
     if (n > sizeof(body))
       return false; /* GCOVR_EXCL_LINE: body overflow after 9F50 */
   }
+  /* Image values (any tag). Same bytes are in `clear`, so CDA covers them. */
+  if (!emitObjs(a, CE_OBJ_GENAC, body, sizeof(body), &n)) return false;
 
   size_t o = 0;
   out[o++] = 0x77;
@@ -655,9 +735,10 @@ static bool buildDpasGpo(CeApp *a, uint8_t *out, uint8_t *outLen) {
   //   iadLen = 8;
   // }
 
-  /* 9F71 CPR from Collis <CPR> (parser → ffi[0:2]) — no capability invent. */
-  uint8_t cpr[2] = {a->ffi[0], a->ffi[1]};
-  if (cpr[0] == 0 && cpr[1] == 0)
+  /* Fig 3-9: 9F71 is mandatory. The two bytes come from the image list. */
+  uint8_t cprLen = 0;
+  const uint8_t *cpr = objFind(a, 0x9F71, CE_OBJ_GPO, &cprLen);
+  if (!cpr || cprLen != 2 || (cpr[0] == 0 && cpr[1] == 0))
     return false;
 
   const bool emvAfl = (afl && aflLen);
@@ -708,13 +789,8 @@ static bool buildDpasGpo(CeApp *a, uint8_t *out, uint8_t *outLen) {
     n = putTlv(inner, sizeof(inner), n, 0x5F25, eff, 3);
     n = putTlv(inner, sizeof(inner), n, 0x9F08, aver, 2);
   }
-  /* Image-driven extras (DF3F / future DFxx) — opaque append after mandatory. */
-  if (a->gpoExtraLen) {
-    if (n + a->gpoExtraLen > sizeof(inner))
-      return false;
-    memcpy(inner + n, a->gpoExtra, a->gpoExtraLen);
-    n += a->gpoExtraLen;
-  }
+  /* Image values for this response. The tag comes from the object, not from here. */
+  if (!emitObjs(a, CE_OBJ_GPO, inner, sizeof(inner), &n)) return false;
   if (n == 0 || n > sizeof(inner))
     return false; /* GCOVR_EXCL_LINE: DPAS inner overflow */
   size_t o = putTlvL(out, CE_MAX_APDU_REC, 0, 0x77, inner, n);
@@ -1082,6 +1158,7 @@ static bool buildQvsdcGpo(CeApp *a, uint8_t *out, uint8_t *outLen) {
   }
   if (a->ffi[0] || a->ffi[1] || a->ffi[2] || a->ffi[3])
     n = putTlv(inner, sizeof(inner), n, 0x9F6E, a->ffi, 4);
+  if (!emitObjs(a, CE_OBJ_GPO, inner, sizeof(inner), &n)) return false;
   if (n > sizeof(inner) || n == 0)
     return false; /* GCOVR_EXCL_LINE: qVSDC inner overflow / empty */
 
@@ -1581,12 +1658,38 @@ static bool handleApdu(CeProfile *p, const uint8_t *cmd, uint8_t cmdLen) {
     }
     ok = reply(tx, txLen);
   } else if (ins == 0xEA) {
-    /* Book C-2: Relay Resistance Protocol (RRP). Only when the card image
-     * declares RRP support. No Kind-A Collis RRP flag in profile yet →
-     * INS not supported → 6D00 (Book 3 unknown INS). */
-    tx = SW_6D00;
-    txLen = sizeof(SW_6D00);
-    ok = reply(tx, txLen);
+    /* Book C-2 EXCHANGE RELAY RESISTANCE DATA. Kernels that have RRP turned
+     * on send this to every Mastercard. 6D00 means "this card has no RRP"
+     * and the kernel continues. A card that declares RRP answers with
+     * 4 bytes of device entropy, min time, max time, estimated time
+     * (each time is 2 bytes, units of 10 microseconds). */
+    CeApp *a = ceProfileCurApp(p);
+    if (!a || !a->rrp) {
+      tx = SW_6D00;
+      txLen = sizeof(SW_6D00);
+      ok = reply(tx, txLen);
+    } else if (cmdLen < 9 || cmd[4] != 4) {
+      tx = SW_6700;
+      txLen = sizeof(SW_6700);
+      ok = reply(tx, txLen);
+    } else {
+      const uint8_t *ent = cmd + 5;
+      localBuf[0] = (uint8_t)(ent[0] ^ 0xFF);
+      localBuf[1] = (uint8_t)(ent[1] ^ 0xFF);
+      localBuf[2] = (uint8_t)(ent[2] ^ 0xFF);
+      localBuf[3] = (uint8_t)(ent[3] ^ 0xFF);
+      localBuf[4] = 0x00; /* min: 0, so a slow reader is never "too fast" */
+      localBuf[5] = 0x00;
+      localBuf[6] = 0xFF; /* max: 655.35 ms */
+      localBuf[7] = 0xFF;
+      localBuf[8] = 0x80; /* estimate: about 328 ms */
+      localBuf[9] = 0x00;
+      localBuf[10] = 0x90;
+      localBuf[11] = 0x00;
+      tx = localBuf;
+      txLen = 12;
+      ok = reply(tx, txLen);
+    }
   } else if (ins == 0xAE) {
     CeApp *a = ceProfileCurApp(p);
     note = 6;

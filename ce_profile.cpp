@@ -262,6 +262,49 @@ CeApp* ceProfileCurApp(CeProfile* p) {
 	return &p->apps[p->curApp];
 }
 
+/* v8 stored a BER-TLV bag (usually one DF3F). v9 stored three fixed slots.
+ * v10 stores the tag with the value. Only the old layouts name a tag here. */
+static bool objsFromBer(CeApp* a, const uint8_t* raw, uint8_t rawLen,
+						 uint8_t where) {
+	size_t i = 0;
+	while (i < rawLen) {
+		uint16_t tag;
+		if ((raw[i] & 0x1F) == 0x1F) {
+			if (i + 1 >= rawLen) return false;
+			if (raw[i + 1] & 0x80) return false; /* longer than two tag bytes */
+			tag = (uint16_t)((raw[i] << 8) | raw[i + 1]);
+			i += 2;
+		} else {
+			tag = raw[i++];
+		}
+		if (i >= rawLen) return false;
+		uint8_t L = raw[i++];
+		if (L & 0x80) return false;
+		if (i + L > rawLen) return false;
+		if (!ceAppAddObj(a, tag, where, raw + i, L)) return false;
+		i += L;
+	}
+	return true;
+}
+
+bool ceAppAddObj(CeApp* a, uint16_t tag, uint8_t where, const uint8_t* val,
+				 uint8_t len) {
+	if (!a || a->objN >= CE_MAX_OBJS) return false;
+	if (!where || (where & ~(CE_OBJ_GPO | CE_OBJ_GENAC))) return false;
+	uint16_t used = 0;
+	if (a->objN)
+		used = (uint16_t)(a->objOff[a->objN - 1] + a->objLen[a->objN - 1]);
+	if ((uint16_t)(used + len) > CE_MAX_OBJ_POOL) return false;
+	uint8_t i = a->objN;
+	a->objTag[i] = tag;
+	a->objWhere[i] = where;
+	a->objLen[i] = len;
+	a->objOff[i] = used;
+	if (len && val) memcpy(a->objPool + used, val, len);
+	a->objN = (uint8_t)(i + 1);
+	return true;
+}
+
 bool ceProfileUnpack(const uint8_t* blob, size_t len, CeProfile* out) {
 	ceProfileClear(out);
 	if (len < 8 || len > CE_MAX_BLOB) return false;
@@ -349,10 +392,57 @@ bool ceProfileUnpack(const uint8_t* blob, size_t len, CeProfile* out) {
 			if (!takeBlob(&p, &left, a->cardAuth, &a->cardAuthLen,
 						  CE_MAX_CARD_AUTH))
 				return false;
-			if (ver >= 8) {
-				if (!takeBlob(&p, &left, a->gpoExtra, &a->gpoExtraLen,
-							  CE_MAX_GPO_EXTRA))
+			if (ver >= 10) {
+				uint8_t nobj = 0;
+				if (!take(&p, &left, &nobj, 1) || nobj > CE_MAX_OBJS)
 					return false;
+				for (uint8_t i = 0; i < nobj; i++) {
+					uint8_t tb[2], where = 0, L = 0;
+					if (!take(&p, &left, tb, 2) || !take(&p, &left, &where, 1) ||
+						!take(&p, &left, &L, 1) || left < L)
+						return false;
+					uint16_t tag = (uint16_t)((tb[0] << 8) | tb[1]);
+					if (!ceAppAddObj(a, tag, where, p, L)) return false;
+					p += L;
+					left -= L;
+				}
+				if (!take(&p, &left, &a->rrp, 1)) return false;
+			} else if (ver >= 8) {
+				uint8_t raw[CE_MAX_OBJ_POOL];
+				uint8_t rawLen = 0;
+				if (!takeBlob(&p, &left, raw, &rawLen, sizeof(raw)))
+					return false;
+				if (ver >= 9) {
+					/* v9 slots had no tag byte: value, then PCII, then mobile CVM. */
+					if (rawLen && !ceAppAddObj(a, 0xDF3F, CE_OBJ_GPO, raw, rawLen))
+						return false; /* GCOVR_EXCL_LINE: v9 value fits the pool */
+					uint8_t pcii[3], pciiLen = 0, mob[3], mobLen = 0;
+					if (!takeBlob(&p, &left, pcii, &pciiLen, sizeof(pcii)) ||
+						!takeBlob(&p, &left, mob, &mobLen, sizeof(mob)))
+						return false; /* GCOVR_EXCL_LINE: v9 slots are length-checked */
+					if (pciiLen &&
+						!ceAppAddObj(a, 0xDF4B, CE_OBJ_GENAC, pcii, pciiLen))
+						return false; /* GCOVR_EXCL_LINE: 3 bytes fit */
+					if (mobLen &&
+						!ceAppAddObj(a, 0x9F71, CE_OBJ_GENAC, mob, mobLen))
+						return false; /* GCOVR_EXCL_LINE: 3 bytes fit */
+				} else if (!objsFromBer(a, raw, rawLen, CE_OBJ_GPO)) {
+					return false;
+				}
+				if (ver >= 9 && !take(&p, &left, &a->rrp, 1)) return false;
+			}
+			/* Before version 10, Discover's two processing bytes lived in the
+			 * form-factor slot. Move them onto the shared list on load. */
+			bool oldDiscover =
+				ver < 10 && a->aidLen >= 5 && a->aid[0] == 0xA0 &&
+				a->aid[1] == 0x00 && a->aid[2] == 0x00 &&
+				((a->aid[3] == 0x01 && a->aid[4] == 0x52) ||
+				 (a->aid[3] == 0x03 && a->aid[4] == 0x24));
+			if (oldDiscover && (a->ffi[0] || a->ffi[1])) {
+				if (!ceAppAddObj(a, 0x9F71, CE_OBJ_GPO, a->ffi, 2))
+					return false; /* GCOVR_EXCL_LINE: two bytes fit the pool */
+				a->ffi[0] = 0;
+				a->ffi[1] = 0;
 			}
 		}
 	}
@@ -448,9 +538,20 @@ bool ceProfileSave(const CeProfile* p) {
 		blob[n++] = a->cardAuthLen;
 		memcpy(blob + n, a->cardAuth, a->cardAuthLen);
 		n += a->cardAuthLen;
-		/* v8 GpoExtras (opaque live-GPO TLV bag) */
-		if (!packPutBlob(blob, &n, sizeof(blob), a->gpoExtra, a->gpoExtraLen))
-			return false;
+		/* v10: image objects (tag, where, value), then the relay-resistance flag */
+		if (n + 1 > sizeof(blob)) return false;
+		blob[n++] = a->objN;
+		for (uint8_t i = 0; i < a->objN; i++) {
+			if (n + 4u + a->objLen[i] > sizeof(blob)) return false;
+			blob[n++] = (uint8_t)(a->objTag[i] >> 8);
+			blob[n++] = (uint8_t)(a->objTag[i] & 0xFF);
+			blob[n++] = a->objWhere[i];
+			blob[n++] = a->objLen[i];
+			memcpy(blob + n, a->objPool + a->objOff[i], a->objLen[i]);
+			n += a->objLen[i];
+		}
+		if (n + 1 > sizeof(blob)) return false;
+		blob[n++] = a->rrp;
 	}
 
 #ifdef CE_HOST_TEST

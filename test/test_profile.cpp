@@ -97,10 +97,10 @@ TEST_F(Profile, CurApp) {
 	EXPECT_EQ(ceProfileCurApp(p), &p->apps[0]);
 }
 
-TEST_F(Profile, UnpackFullV8ThenSaveIsByteIdentical) {
+TEST_F(Profile, UnpackFullThenSaveIsByteIdentical) {
 	BlobSpec s = fullSpec();
-	s.apps[0].gpoExtra = H("DF3F0401020304");
-	s.apps[1].gpoExtra = H("DF3F0401020304");
+	s.apps[0].objs.push_back({0xDF3F, CE_OBJ_GPO, H("01020304")});
+	s.apps[1].objs.push_back({0xDF3F, CE_OBJ_GPO, H("01020304")});
 	Bytes in = buildBlob(s);
 	CeProfile* p = prof();
 	ASSERT_TRUE(unpack(in, p));
@@ -119,7 +119,11 @@ TEST_F(Profile, UnpackFullV8ThenSaveIsByteIdentical) {
 	EXPECT_EQ(a.aipOdaLen, 2);
 	EXPECT_EQ(a.aflOdaLen, 4);
 	EXPECT_EQ(a.cardAuthLen, 7);
-	EXPECT_EQ(a.gpoExtraLen, 7);
+	EXPECT_EQ(a.objN, 1);
+	EXPECT_EQ(a.objTag[0], 0xDF3F);
+	EXPECT_EQ(a.objWhere[0], CE_OBJ_GPO);
+	EXPECT_EQ(Bytes(a.objPool + a.objOff[0], a.objPool + a.objOff[0] + 4),
+			  H("01020304"));
 	EXPECT_EQ(a.cvn, 0x10);
 	EXPECT_EQ(a.dki, 1);
 	EXPECT_EQ(a.numRecords, 2);
@@ -132,7 +136,7 @@ TEST_F(Profile, UnpackFullV8ThenSaveIsByteIdentical) {
 	ASSERT_TRUE(ceProfileLoad(q));
 	EXPECT_EQ(q->numApps, 2);
 	EXPECT_EQ(memcmp(q->apps[1].aid, p->apps[1].aid, 7), 0);
-	EXPECT_EQ(q->apps[0].gpoExtraLen, 7);
+	EXPECT_EQ(q->apps[0].objN, 1);
 }
 
 TEST_F(Profile, UnpackV7HasNoGpoExtra) {
@@ -141,9 +145,67 @@ TEST_F(Profile, UnpackV7HasNoGpoExtra) {
 	CeProfile* p = prof();
 	ASSERT_TRUE(unpack(buildBlob(s), p));
 	EXPECT_EQ(p->version, 7);
-	EXPECT_EQ(p->apps[0].gpoExtraLen, 0);
+	EXPECT_EQ(p->apps[0].objN, 0);
 	ASSERT_TRUE(ceProfileSave(p));
 	EXPECT_EQ(savedBlob()[4], CE_PROF_VERSION);
+}
+
+TEST_F(Profile, UnpackV8BerBecomesObjects) {
+	BlobSpec s = fullSpec();
+	s.version = 8;
+	s.apps[0].df3f = H("DF3F0401020304");
+	s.apps[1].df3f = H("57020102");
+	CeProfile* p = prof();
+	ASSERT_TRUE(unpack(buildBlob(s), p));
+	EXPECT_EQ(p->apps[0].objN, 1);
+	EXPECT_EQ(p->apps[0].objTag[0], 0xDF3F);
+	EXPECT_EQ(p->apps[0].objWhere[0], CE_OBJ_GPO);
+	EXPECT_EQ(Bytes(p->apps[0].objPool, p->apps[0].objPool + 4), H("01020304"));
+	EXPECT_EQ(p->apps[1].objN, 1);
+	EXPECT_EQ(p->apps[1].objTag[0], 0x57);
+	EXPECT_EQ(p->apps[0].rrp, 0);
+}
+
+TEST_F(Profile, UnpackV8RejectsBrokenBer) {
+	BlobSpec s = fullSpec();
+	s.version = 8;
+	s.apps[0].df3f = H("DF3F0401");
+	EXPECT_FALSE(unpack(buildBlob(s), prof()));
+	s.apps[0].df3f = H("DF81");
+	EXPECT_FALSE(unpack(buildBlob(s), prof()));
+	s.apps[0].df3f = H("DF");
+	EXPECT_FALSE(unpack(buildBlob(s), prof()));
+	s.apps[0].df3f = H("DF3F");
+	EXPECT_FALSE(unpack(buildBlob(s), prof()));
+	s.apps[0].df3f = H("DF3F8101");
+	EXPECT_FALSE(unpack(buildBlob(s), prof()));
+}
+
+TEST_F(Profile, UnpackV9SlotsBecomeObjects) {
+	BlobSpec s = fullSpec();
+	s.version = 9;
+	s.apps[0].df3f = H("0102");
+	s.apps[0].pcii = H("000100");
+	s.apps[0].mobileCvm = H("3F0300");
+	s.apps[0].rrp = 1;
+	CeProfile* p = prof();
+	ASSERT_TRUE(unpack(buildBlob(s), p));
+	EXPECT_EQ(p->apps[0].objN, 3);
+	EXPECT_EQ(p->apps[0].objTag[0], 0xDF3F);
+	EXPECT_EQ(p->apps[0].objWhere[0], CE_OBJ_GPO);
+	EXPECT_EQ(p->apps[0].objTag[1], 0xDF4B);
+	EXPECT_EQ(p->apps[0].objWhere[1], CE_OBJ_GENAC);
+	EXPECT_EQ(p->apps[0].objTag[2], 0x9F71);
+	EXPECT_EQ(p->apps[0].rrp, 1);
+	EXPECT_EQ(p->apps[1].objN, 0);
+	ASSERT_TRUE(ceProfileSave(p));
+	EXPECT_EQ(savedBlob()[4], CE_PROF_VERSION);
+}
+
+TEST_F(Profile, UnpackV10RejectsBadWhere) {
+	BlobSpec s = fullSpec();
+	s.apps[0].objs.push_back({0x9F99, 0, H("01")});
+	EXPECT_FALSE(unpack(buildBlob(s), prof()));
 }
 
 TEST_F(Profile, UnpackV6HasNoTrailer) {
@@ -358,18 +420,18 @@ CeProfile* withRemainingBeforePan(size_t remaining) {
 TEST_F(Profile, SaveSizeLimitsExactFitAndOverflow) {
 	// Total required after the pan blob, if nothing is truncated (no ICC):
 	// pan(1+10) + fixed + icc-empty(3) + track2/pdol/name lens(3) +
-	// v8 trailer (ctq2+ffi4+cvn+dki + 4 empty len bytes incl gpoExtra) = 12
+	// v10 trailer (ctq2+ffi4+cvn+dki + 3 empty lens + object count + rrp) = 13
 	CeProfile* p = withRemainingBeforePan(0);
-	size_t need = 11 + fixedAfterPan(&p->apps[0]) + 3 + 3 + 12;
+	size_t need = 11 + fixedAfterPan(&p->apps[0]) + 3 + 3 + 13;
 	// exact fit
 	p = withRemainingBeforePan(need);
 	EXPECT_TRUE(ceProfileSave(p));
 	EXPECT_EQ(savedBlob().size(), (size_t)CE_MAX_BLOB);
-	// one byte short: empty GpoExtras length byte fails packPutBlob
+	// one byte short: the relay-resistance flag byte does not fit
 	p = withRemainingBeforePan(need - 1);
 	EXPECT_FALSE(ceProfileSave(p));
-	// two bytes short: v7-style trailer size check (before GpoExtras) fails
-	p = withRemainingBeforePan(need - 2);
+	// three bytes short: the fixed trailer through card-auth does not fit
+	p = withRemainingBeforePan(need - 3);
 	EXPECT_FALSE(ceProfileSave(p));
 }
 

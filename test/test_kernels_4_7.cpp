@@ -115,10 +115,44 @@ TEST(Kernel5Jcb, SelectGpoGenAcFromKit) {
 	Bytes cid;
 	ASSERT_TRUE(tlvGet(r.v, 0x9F27, &cid));
 	EXPECT_EQ(cid, H("80"));
-	/* Book C-5 Table 4-3/4-4: 9F50 Cardholder Verification Status mandatory. */
+	/* Book C-5 Table 4-3/4-4: 9F50 Cardholder Verification Status mandatory.
+	 * The file leaves it out, so the answer stays No CVM. */
 	Bytes cvs;
 	ASSERT_TRUE(tlvGet(r.v, 0x9F50, &cvs));
 	EXPECT_EQ(cvs, H("00"));
+}
+
+TEST(Kernel5Jcb, GenAcUsesImageCardholderVerificationStatus) {
+	resetAll();
+	CeProfile* p = newProfile();
+	ASSERT_TRUE(loadKitBlob("JCB_TCI_TestCard_A", p));
+	CeApp* a = &p->apps[0];
+	uint8_t sig = 0x10; /* Signature */
+	ASSERT_TRUE(ceAppAddObj(a, 0x9F50, CE_OBJ_GENAC, &sig, 1));
+	ASSERT_EQ(apdu(p, selectAid(*a)).sw(), 0x9000);
+	ASSERT_EQ(apdu(p, gpoEmpty()).sw(), 0x9000);
+	Rapdu r = apdu(p, genacArqc(zeroCdolFor(*a)));
+	ASSERT_EQ(r.sw(), 0x9000);
+	Bytes cvs;
+	ASSERT_TRUE(tlvGet(r.v, 0x9F50, &cvs));
+	EXPECT_EQ(cvs, H("10"));
+	int seen = 0;
+	for (size_t i = 0; i + 2 < r.v.size(); i++) {
+		if (r.v[i] == 0x9F && r.v[i + 1] == 0x50 && r.v[i + 2] == 0x01)
+			seen++;
+	}
+	EXPECT_EQ(seen, 1);
+}
+
+TEST(Kernel5Jcb, GenAcRefusesOversizedVerificationStatus) {
+	resetAll();
+	CeProfile* p = newProfile();
+	ASSERT_TRUE(loadKitBlob("JCB_TCI_TestCard_A", p));
+	CeApp* a = &p->apps[0];
+	ASSERT_TRUE(ceAppAddObj(a, 0x9F50, CE_OBJ_GENAC, H("1010").data(), 2));
+	ASSERT_EQ(apdu(p, selectAid(*a)).sw(), 0x9000);
+	ASSERT_EQ(apdu(p, gpoEmpty()).sw(), 0x9000);
+	EXPECT_EQ(apdu(p, genacArqc(zeroCdolFor(*a))).sw(), 0x6985);
 }
 
 TEST(Kernel6Discover, MsdGpoHasTrack2) {
@@ -198,13 +232,21 @@ TEST(Kernel6Discover, UsDebitRid324Kernel6) {
 }
 
 TEST(Kernel6Discover, LiveGpoRefusesWithoutCpr) {
-	/* Fig 3-9 9F71 from image CPR only — no default capabilities invent. */
+	/* Fig 3-9 9F71 from the image list only — no default capabilities invent. */
 	resetAll();
 	CeProfile* p = newProfile();
 	ASSERT_TRUE(loadKitBlob("Discover_Card03", p));
 	CeApp* a = &p->apps[0];
-	a->ffi[0] = 0;
-	a->ffi[1] = 0;
+	bool zeroed = false;
+	for (uint8_t i = 0; i < a->objN; i++) {
+		if (a->objTag[i] == 0x9F71 && (a->objWhere[i] & CE_OBJ_GPO) &&
+			a->objLen[i] == 2) {
+			a->objPool[a->objOff[i]] = 0;
+			a->objPool[a->objOff[i] + 1] = 0;
+			zeroed = true;
+		}
+	}
+	ASSERT_TRUE(zeroed);
 	ASSERT_EQ(apdu(p, selectAid(*a)).sw(), 0x9000);
 	EXPECT_EQ(apdu(p, gpoEmpty()).sw(), 0x6985);
 }
@@ -247,14 +289,13 @@ TEST(Kernel6Discover, LiveGpoUsesImageIad) {
 	EXPECT_NE(Bytes(iad.end() - 4, iad.end()), Bytes(4, 0x22));
 }
 
-TEST(Kernel6Discover, LiveGpoAppendsGpoExtras) {
-	/* Opaque GpoExtras (e.g. DF3F) appended after Fig 3-9 / Fig 3-10 tags. */
+TEST(Kernel6Discover, LiveGpoEmitsStorageDataElement) {
+	/* Image holds the DF3F value. Live GPO adds the tag. */
 	resetAll();
 	CeProfile* p = newProfile();
 	ASSERT_TRUE(loadKitBlob("Discover_Card03", p));
 	CeApp* a = &p->apps[0];
-	Bytes extra = H(
-		"DF3F72"
+	Bytes value = H(
 		"0102030405060708090A0B0C0D0E0F10"
 		"1112131415161718191A1B1C1D1E1F20"
 		"2122232425262728292A2B2C2D2E2F30"
@@ -263,10 +304,10 @@ TEST(Kernel6Discover, LiveGpoAppendsGpoExtras) {
 		"5152535455565758595A5B5C5D5E5F60"
 		"6162636465666768696A6B6C6D6E6F70"
 		"7172");
-	ASSERT_EQ(extra.size(), 117u);
-	ASSERT_LE(extra.size(), (size_t)CE_MAX_GPO_EXTRA);
-	memcpy(a->gpoExtra, extra.data(), extra.size());
-	a->gpoExtraLen = (uint8_t)extra.size();
+	ASSERT_EQ(value.size(), 0x72u);
+	ASSERT_LE(value.size(), (size_t)CE_MAX_OBJ_POOL);
+	ASSERT_TRUE(ceAppAddObj(a, 0xDF3F, CE_OBJ_GPO, value.data(),
+							(uint8_t)value.size()));
 	ASSERT_EQ(apdu(p, selectAid(*a)).sw(), 0x9000);
 	Rapdu g = apdu(p, gpoEmpty());
 	ASSERT_EQ(g.sw(), 0x9000);
@@ -280,14 +321,20 @@ TEST(Kernel6Discover, LiveGpoAppendsGpoExtras) {
 }
 
 TEST(Kernel6Discover, Test2DciDf3fKindaLiveGpo) {
-	/* TEST2 Kind-A from DCI_DF3F_v4: EMV AFL + GpoExtras DF3F b114. */
+	/* TEST2 Kind-A from DCI_DF3F_v4: EMV AFL + Storage Data Element value. */
 	resetAll();
 	CeProfile* p = newProfile();
 	ASSERT_TRUE(loadKitBlob("DCI_DF3F_v4_kinda", p));
 	CeApp* a = &p->apps[0];
-	EXPECT_EQ(a->gpoExtraLen, 117);
-	EXPECT_EQ(a->gpoExtra[0], 0xDF);
-	EXPECT_EQ(a->gpoExtra[1], 0x3F);
+	EXPECT_EQ(a->objN, 2);
+	EXPECT_EQ(a->objTag[0], 0xDF3F);
+	EXPECT_EQ(a->objWhere[0], CE_OBJ_GPO);
+	EXPECT_EQ(a->objLen[0], 0x72);
+	EXPECT_EQ(a->objTag[1], 0x9F71);
+	EXPECT_EQ(a->objWhere[1], CE_OBJ_GPO);
+	EXPECT_EQ(a->objLen[1], 2);
+	EXPECT_EQ(a->objPool[a->objOff[0]], 0x01);
+	EXPECT_EQ(a->objPool[a->objOff[0] + 0x71], 0x72);
 	ASSERT_EQ(apdu(p, selectAid(*a)).sw(), 0x9000);
 	Rapdu g = apdu(p, gpoEmpty());
 	ASSERT_EQ(g.sw(), 0x9000);
@@ -306,7 +353,9 @@ TEST(Kernel6Discover, Test2DciNoDf3fKindaLiveGpo) {
 	CeProfile* p = newProfile();
 	ASSERT_TRUE(loadKitBlob("DCI_NO_DF3F_v4_kinda", p));
 	CeApp* a = &p->apps[0];
-	EXPECT_EQ(a->gpoExtraLen, 0);
+	EXPECT_EQ(a->objN, 1);
+	EXPECT_EQ(a->objTag[0], 0x9F71);
+	EXPECT_EQ(a->objWhere[0], CE_OBJ_GPO);
 	ASSERT_EQ(apdu(p, selectAid(*a)).sw(), 0x9000);
 	Rapdu g = apdu(p, gpoEmpty());
 	ASSERT_EQ(g.sw(), 0x9000);
@@ -319,7 +368,14 @@ TEST(Kernel6Discover, LiveGpoExtrasOverflowRefuses) {
 	CeProfile* p = newProfile();
 	ASSERT_TRUE(loadKitBlob("Discover_Card03", p));
 	CeApp* a = &p->apps[0];
-	a->gpoExtraLen = 255; /* intentional lie past CE_MAX_GPO_EXTRA */
+	ASSERT_GT(a->objN, 0);
+	ASSERT_LT(a->objN, CE_MAX_OBJS);
+	uint8_t i = a->objN;
+	a->objWhere[i] = CE_OBJ_GPO;
+	a->objTag[i] = 0xDF01;
+	a->objOff[i] = 0;
+	a->objLen[i] = 255; /* past the value pool: refuse, do not read it */
+	a->objN = (uint8_t)(i + 1);
 	ASSERT_EQ(apdu(p, selectAid(*a)).sw(), 0x9000);
 	EXPECT_EQ(apdu(p, gpoEmpty()).sw(), 0x6985);
 }
@@ -482,6 +538,64 @@ TEST_P(KitKernels457, PpseAidGpoAndReads) {
 	ASSERT_GE(s.size(), 3u);
 	EXPECT_EQ(s[0][0], 0x6F);
 	EXPECT_EQ(s[2].back(), 0x00) << GetParam();
+}
+
+TEST(Kernel2Mastercard, OnDeviceCvmImageReturnsDf4b) {
+	resetAll();
+	CeProfile* p = newProfile();
+	ASSERT_TRUE(loadKitBlob("GENERATED_MC_MChip_on_device_CVM", p));
+	CeApp* a = &p->apps[0];
+	Bytes aip;
+	ASSERT_TRUE(tlvGet(Bytes(a->gpo, a->gpo + a->gpoLen), 0x82, &aip));
+	EXPECT_EQ(aip, H("1A80"));
+	EXPECT_EQ(a->objTag[0], 0xDF4B);
+	EXPECT_EQ(Bytes(a->objPool + a->objOff[0],
+					a->objPool + a->objOff[0] + a->objLen[0]),
+			  H("000100"));
+	ASSERT_EQ(apdu(p, selectAid(*a)).sw(), 0x9000);
+	ASSERT_EQ(apdu(p, gpoEmpty()).sw(), 0x9000);
+	Rapdu r = apdu(p, genacArqc(zeroCdolFor(*a)));
+	ASSERT_EQ(r.sw(), 0x9000);
+	Bytes pcii;
+	ASSERT_TRUE(tlvGet(r.v, 0xDF4B, &pcii));
+	EXPECT_EQ(pcii, H("000100"));
+}
+
+TEST(Kernel2Mastercard, RelayResistanceImageAnswersEa) {
+	resetAll();
+	CeProfile* p = newProfile();
+	ASSERT_TRUE(loadKitBlob("GENERATED_MC_MChip_relay_resistance", p));
+	CeApp* a = &p->apps[0];
+	EXPECT_EQ(a->rrp, 1);
+	ASSERT_EQ(apdu(p, selectAid(*a)).sw(), 0x9000);
+	EXPECT_EQ(apdu(p, H("80EA000004A1B2C3D400")).hex(), "5E4D3C2B0000FFFF80009000");
+}
+
+TEST(Kernel2Mastercard, PlainF1DoesNotAnswerRelayResistance) {
+	resetAll();
+	CeProfile* p = newProfile();
+	ASSERT_TRUE(loadKitBlob("GENERATED_MC_CDA_ARQC_online_F1", p));
+	CeApp* a = &p->apps[0];
+	EXPECT_EQ(a->rrp, 0);
+	ASSERT_EQ(apdu(p, selectAid(*a)).sw(), 0x9000);
+	EXPECT_EQ(apdu(p, H("80EA000004A1B2C3D400")).hex(), "6D00");
+}
+
+TEST(Kernel4Amex, MobileCvmImageReturns9F71) {
+	resetAll();
+	CeProfile* p = newProfile();
+	ASSERT_TRUE(loadKitBlob("GENERATED_Amex_XP_EP001_mobile_CVM", p));
+	CeApp* a = &p->apps[0];
+	EXPECT_EQ(Bytes(a->objPool + a->objOff[0],
+					a->objPool + a->objOff[0] + a->objLen[0]),
+			  H("3F0300"));
+	ASSERT_EQ(apdu(p, selectAid(*a)).sw(), 0x9000);
+	ASSERT_EQ(apdu(p, gpoEmpty()).sw(), 0x9000);
+	Rapdu r = apdu(p, genacArqc(zeroCdolFor(*a)));
+	ASSERT_EQ(r.sw(), 0x9000);
+	Bytes cvm;
+	ASSERT_TRUE(tlvGet(r.v, 0x9F71, &cvm));
+	EXPECT_EQ(cvm, H("3F0300"));
 }
 
 INSTANTIATE_TEST_SUITE_P(

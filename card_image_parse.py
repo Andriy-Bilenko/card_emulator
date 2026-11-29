@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 MAGIC = b"T6P5"
-VERSION = 8  # v6/v7 still unpack on device; new packs are v8 (GpoExtras)
+VERSION = 10  # v6..v9 still unpack on device; new packs are v10 (tag list)
 FLAG_HAS_IMK = 0x01
 FLAG_HAS_LIVE_AC = 0x02
 FLAG_HAS_PSE = 0x04
@@ -45,7 +45,21 @@ MAX_APP_REC = 72  # Oshchad: 6 AFL + blind SFI5/6/11
 MAX_AID = 16
 MAX_FCI = 200
 MAX_GPO = 100  # stored static GPO (MC); Visa live-builds into CE_MAX_APDU_REC
-MAX_GPO_EXTRA = 160  # opaque live-GPO TLV bag (DF3F b114 + headroom)
+# Image values copied into a live response. The engine does not switch on the tag.
+WHERE_GPO = 0x01
+WHERE_GENAC = 0x02
+MAX_OBJS = 8
+MAX_OBJ_VAL = 160
+MAX_OBJ_POOL = 192
+# Kind-A element name -> (tag, which live response). Add a row for a new tag.
+LIVE_OBJECTS = (
+    ("StorageDataElement", 0xDF3F, WHERE_GPO),
+    ("CPR", 0x9F71, WHERE_GPO),
+    ("CardProcessingRequirements", 0x9F71, WHERE_GPO),
+    ("POSCardholderInteractionInformation", 0xDF4B, WHERE_GENAC),
+    ("MobileCVMResults", 0x9F71, WHERE_GENAC),
+    ("CardholderVerificationStatus", 0x9F50, WHERE_GENAC),
+)
 MAX_REC = 256  # CE_MAX_APDU_REC; >253 sent via TgSetMetaData chaining
 MAX_PAN = 10
 MAX_CDOL = 128
@@ -321,7 +335,8 @@ class AppProfile:
     aip_oda: bytes = b""
     afl_oda: bytes = b""
     card_auth: bytes = b""  # 9F69
-    gpo_extra: bytes = b""  # opaque BER-TLV for live GPO append (v8)
+    objs: List[Tuple[int, int, bytes]] = field(default_factory=list)
+    rrp: int = 0  # 1 = answer INS EA (relay resistance)
 
 
 @dataclass
@@ -361,6 +376,46 @@ def _merge_named_hex(dst: Dict[str, bytes], src: Dict[str, bytes]) -> None:
         ):
             continue
         dst[name] = val
+
+
+def _reject_private_bags(app: ET.Element) -> None:
+    """GpoExtras was a private bag. Kind-A stores each value under its own name."""
+    for el in app.iter():
+        if local(el.tag) == "GpoExtras":
+            raise ValueError(
+                "GpoExtras is not a Kind-A element; use a named element "
+                "(the value only, no tag or length)"
+            )
+
+
+def _includes_own_tag(tag: int, val: bytes) -> bool:
+    tb = tag_bytes(tag)
+    if len(val) < len(tb) + 1 or not val.startswith(tb):
+        return False
+    ln = val[len(tb)]
+    return ln < 0x80 and len(tb) + 1 + ln == len(val)
+
+
+def _live_objects(named: Dict[str, bytes]) -> Tuple[List[Tuple[int, int, bytes]], int]:
+    """(tag, where, value) from LIVE_OBJECTS, plus the relay-resistance flag."""
+    objs: List[Tuple[int, int, bytes]] = []
+    pool = 0
+    for name, tag, where in LIVE_OBJECTS:
+        val = named.get(name, b"")
+        if not val:
+            continue
+        if len(val) > MAX_OBJ_VAL:
+            raise ValueError(f"{name} len {len(val)} > {MAX_OBJ_VAL}")
+        if _includes_own_tag(tag, val):
+            raise ValueError(f"{name} holds the value, not the tag and length")
+        if pool + len(val) > MAX_OBJ_POOL:
+            raise ValueError(f"live objects {pool + len(val)} > {MAX_OBJ_POOL}")
+        pool += len(val)
+        objs.append((tag, where, val))
+    rrp_b = named.get("RelayResistanceSupported", b"")
+    if rrp_b and rrp_b != b"\x01":
+        raise ValueError("RelayResistanceSupported must be 01 or omitted")
+    return objs, 1 if rrp_b == b"\x01" else 0
 
 
 def collect_named_hex_deep(parent: ET.Element) -> Dict[str, bytes]:
@@ -885,6 +940,9 @@ def parse_one_app(app: ET.Element, *, require_prio: bool = False) -> AppProfile:
         if local(c.tag).endswith("ApplicationData"):
             _merge_named_hex(named, collect_named_hex_deep(c))
 
+    _reject_private_bags(app)
+    objs, rrp = _live_objects(named)
+
     vals = values_from_names(named)
     keys_el = find_child(app, "Keys")
     imk = merge_keys(keys_el, vals)
@@ -958,6 +1016,17 @@ def parse_one_app(app: ET.Element, *, require_prio: bool = False) -> AppProfile:
         or (len(aid) >= 5 and aid[:5] == bytes.fromhex("A000000003"))
     )
     is_unionpay = len(aid) >= 5 and aid[:5] == bytes.fromhex("A000000333")
+    # Discover, Visa, and UnionPay build the first answer at tap time and copy
+    # the shared list onto it. Mastercard, Amex, and JCB send the saved answer.
+    # A list entry aimed at that saved answer would be dropped with no error.
+    live_first_answer = is_dpas or is_visa or is_unionpay
+    if not live_first_answer:
+        for _tag, where, _val in objs:
+            if where & WHERE_GPO:
+                raise ValueError(
+                    f"AID={aid.hex().upper()}: put this value inside the saved "
+                    "first answer or a record"
+                )
     # AIP (incl. Amex CDA / EMV-mode bits) is passed through untouched
     # (EMV Book 3 Table 41 / Expresspay CardImage). No FEIG-specific rewrite —
     # terminal CAM/CDA edges are resolved after device testing (resign / image).
@@ -1109,9 +1178,6 @@ def parse_one_app(app: ET.Element, *, require_prio: bool = False) -> AppProfile:
     card_auth = named.get("CardAuthenticationRelatedData", b"")
     if len(card_auth) > MAX_CARD_AUTH:
         card_auth = card_auth[:MAX_CARD_AUTH]
-    gpo_extra = named.get("GpoExtras", b"")
-    if len(gpo_extra) > MAX_GPO_EXTRA:
-        raise ValueError(f"GpoExtras len {len(gpo_extra)} > {MAX_GPO_EXTRA}")
     cvn_b = named.get("CryptogramVersionNumber", b"")
     cvn = cvn_b[0] if cvn_b else 0
     dki_b = named.get("DerivationKeyIndex", b"")
@@ -1141,19 +1207,6 @@ def parse_one_app(app: ET.Element, *, require_prio: bool = False) -> AppProfile:
     if is_visa or is_unionpay:
         flags |= FLAG_QVSDC
         # qVSDC / QuickPass: crypto in GPO, no GEN AC (Book C-3 / C-7).
-
-    # Discover/D-PAS: stash Card Processing Requirements (9F71) in ffi[0:2]
-    # for live GPO (C-6 mandatory). FormFactorIndicator unused on MSD path.
-    if is_dpas:
-        cpr = named.get("CPR") or named.get("CardProcessingRequirements") or b""
-        if len(cpr) >= 2:
-            ffi = cpr[:2] + (ffi[2:4] if len(ffi) > 2 else b"")
-        # DOCS-PURE: no invent CPR 007F when Collis omits <CPR/>.
-        # Was: elif len(ffi) < 2: ffi = b"\x00\x7F" so live K6 GPO always had
-        # 9F71. Useful for incomplete dumps; Fig 3-9 requires card CPR — engine
-        # refuses when ffi is empty/zero.
-        # elif len(ffi) < 2:
-        #     ffi = b"\x00\x7F"
 
     # AIP DDA/CDA bits are passed through from the image (EMV Book 3 Table 41);
     # no ICC-key gate here: INTERNAL AUTHENTICATE / CDA GEN AC fail on the device
@@ -1197,7 +1250,8 @@ def parse_one_app(app: ET.Element, *, require_prio: bool = False) -> AppProfile:
         aip_oda=aip_oda[:2] if aip_oda else b"",
         afl_oda=afl_oda,
         card_auth=card_auth,
-        gpo_extra=gpo_extra,
+        objs=objs,
+        rrp=rrp,
     )
 
 
@@ -1281,7 +1335,14 @@ def pack_profile(p: Profile) -> bytes:
         _u8_blob(buf, a.aip_oda[:2] if a.aip_oda else b"", "AIP_ODA")
         _u8_blob(buf, a.afl_oda, "AFL_ODA")
         _u8_blob(buf, a.card_auth, "CardAuth")
-        _u8_blob(buf, a.gpo_extra, "GpoExtras")
+        buf.append(len(a.objs) & 0xFF)
+        for tag, where, val in a.objs:
+            buf.append((tag >> 8) & 0xFF)
+            buf.append(tag & 0xFF)
+            buf.append(where & 0xFF)
+            buf.append(len(val) & 0xFF)
+            buf.extend(val)
+        buf.append(a.rrp & 0xFF)
 
     if total_rec > MAX_RECORDS_TOTAL:
         raise ValueError(f"total records {total_rec} > {MAX_RECORDS_TOTAL}")

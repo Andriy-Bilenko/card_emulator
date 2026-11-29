@@ -36,11 +36,19 @@ struct AppSpec {
 	Bytes ctq = H("3800"), ffi = H("20700000");
 	uint8_t cvn = 0x10, dki = 1;
 	Bytes aipOda, aflOda, cardAuth;
-	Bytes gpoExtra; /* v8 opaque live-GPO TLV bag */
+	Bytes df3f; /* v8: BER-TLV bag; v9: first slot value (no tag) */
+	Bytes pcii, mobileCvm;
+	struct Obj {
+		uint16_t tag = 0;
+		uint8_t where = 0;
+		Bytes val;
+	};
+	std::vector<Obj> objs; /* v10 */
+	uint8_t rrp = 0;
 };
 
 struct BlobSpec {
-	uint8_t version = 8;
+	uint8_t version = 10;
 	uint8_t flags = 0;
 	uint32_t magic = CE_PROF_MAGIC;
 	Bytes ppse = H("6F00" "9000");
@@ -107,8 +115,24 @@ inline Bytes buildBlob(const BlobSpec& s) {
 			putBlob(o, a.aipOda);
 			putBlob(o, a.aflOda);
 			putBlob(o, a.cardAuth);
-			if (s.version >= 8)
-				putBlob(o, a.gpoExtra);
+			if (s.version >= 10) {
+				o.push_back((uint8_t)a.objs.size());
+				for (const AppSpec::Obj& ob : a.objs) {
+					o.push_back((uint8_t)(ob.tag >> 8));
+					o.push_back((uint8_t)(ob.tag & 0xFF));
+					o.push_back(ob.where);
+					o.push_back((uint8_t)ob.val.size());
+					o.insert(o.end(), ob.val.begin(), ob.val.end());
+				}
+				o.push_back(a.rrp);
+			} else if (s.version >= 8) {
+				putBlob(o, a.df3f);
+				if (s.version >= 9) {
+					putBlob(o, a.pcii);
+					putBlob(o, a.mobileCvm);
+					o.push_back(a.rrp);
+				}
+			}
 		}
 	}
 	return o;

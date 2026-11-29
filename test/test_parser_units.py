@@ -503,7 +503,7 @@ def _run_main(argv):
 
 
 def test_main_ok(capsys):
-    _run_main([str(ROOT / "card_images" / "K3_Visa" / "Visa_Electron.xml")])
+    _run_main([str(ROOT / "card_images" / "K3_payWave" / "TEST1_VisaElectron.xml")])
     out = capsys.readouterr().out
     assert "profile_bytes=" in out
 
@@ -518,7 +518,7 @@ def test_main_reject(capsys, tmp_path):
 
 
 def test_main_offlinecam_golden(capsys):
-    src = ROOT / "card_images" / "K2_Mastercard" / "MC_repaired_OfflineCAM_04.xml"
+    src = ROOT / "card_images" / "K2_PayPass" / "MC_repaired_OfflineCAM_04.xml"
     _run_main([str(src)])
     assert "GOLDEN OfflineCAM_04 OK" in capsys.readouterr().out
 

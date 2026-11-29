@@ -517,9 +517,88 @@ def test_err_gpo_too_long(tmp_path):
     reject(tmp_path, card(app(afl=hexs(100))), "GPO len")
 
 
-def test_err_gpo_extras_too_long(tmp_path):
-    data = T2 + "<GpoExtras>%s</GpoExtras>" % hexs(cip.MAX_GPO_EXTRA + 1)
-    reject(tmp_path, card(app(data=data)), "GpoExtras len")
+def test_err_gpo_extras_rejected(tmp_path):
+    data = T2 + "<GpoExtras>DF 3F 01 01</GpoExtras>"
+    reject(tmp_path, card(app(data=data)), "GpoExtras is not a Kind-A")
+
+
+def test_err_storage_data_element(tmp_path):
+    reject(
+        tmp_path,
+        card(app(data=T2 + "<StorageDataElement>DF 3F 01 01</StorageDataElement>")),
+        "not the tag",
+    )
+    reject(
+        tmp_path,
+        card(app(data=T2 + "<StorageDataElement>%s</StorageDataElement>" % hexs(cip.MAX_OBJ_VAL + 1))),
+        "StorageDataElement len",
+    )
+    big = hexs(100)
+    reject(
+        tmp_path,
+        card(
+            app(
+                data=T2
+                + "<StorageDataElement>%s</StorageDataElement>" % big
+                + "<POSCardholderInteractionInformation>%s</POSCardholderInteractionInformation>" % big
+            )
+        ),
+        "live objects",
+    )
+    reject(
+        tmp_path,
+        card(app(data=T2 + "<RelayResistanceSupported>02</RelayResistanceSupported>")),
+        "RelayResistanceSupported",
+    )
+
+
+def test_live_objects_round_trip(tmp_path):
+    data = (
+        T2
+        + "<POSCardholderInteractionInformation>00 01 00</POSCardholderInteractionInformation>"
+        + "<MobileCVMResults>3F 03 00</MobileCVMResults>"
+        + "<RelayResistanceSupported>01</RelayResistanceSupported>"
+    )
+    plain = parse(tmp_path, card(app(data=T2))).apps[0]
+    a = parse(tmp_path, card(app(data=data))).apps[0]
+    assert a.gpo == plain.gpo
+    assert a.objs == [
+        (0xDF4B, cip.WHERE_GENAC, bytes.fromhex("000100")),
+        (0x9F71, cip.WHERE_GENAC, bytes.fromhex("3F0300")),
+    ]
+    assert a.rrp == 1
+
+
+def test_discover_file_values_join_the_list(tmp_path):
+    data = (
+        T2
+        + "<StorageDataElement>01 02</StorageDataElement>"
+        + "<CPR>00 7F</CPR>"
+        + "<CardholderVerificationStatus>10</CardholderVerificationStatus>"
+    )
+    a = parse(
+        tmp_path, card(app(aid="A0 00 00 01 52 30 10", data=data))
+    ).apps[0]
+    assert a.ffi == b""
+    assert a.objs == [
+        (0xDF3F, cip.WHERE_GPO, bytes.fromhex("0102")),
+        (0x9F71, cip.WHERE_GPO, bytes.fromhex("007F")),
+        (0x9F50, cip.WHERE_GENAC, bytes.fromhex("10")),
+    ]
+
+
+def test_jcb_verification_status_from_the_file(tmp_path):
+    data = T2 + "<CardholderVerificationStatus>10</CardholderVerificationStatus>"
+    a = parse(tmp_path, card(app(aid="A0 00 00 00 65 10 10", data=data))).apps[0]
+    assert (0x9F50, cip.WHERE_GENAC, b"\x10") in a.objs
+
+
+def test_err_static_first_answer_rejects_extra_value(tmp_path):
+    reject(
+        tmp_path,
+        card(app(data=T2 + "<StorageDataElement>01 02</StorageDataElement>")),
+        "saved first answer",
+    )
 
 
 def test_err_fci_too_long(tmp_path):
