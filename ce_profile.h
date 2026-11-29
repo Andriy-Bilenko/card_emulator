@@ -23,7 +23,7 @@
 #define CE_MAX_SHARED_REC 8	 // up to 8 PSE “shared” EF records
 #define CE_MAX_APP_REC 72	 // AFL + blind SFI scan (Oshchad-class dumps)
 #define CE_MAX_APDU_REC \
-	256 /* max R-APDU; >253 uses TgSetMetaData ISO-DEP chaining */
+	256 /* max R-APDU; >253 is one TgSetData on an extended host frame */
 #define CE_MAX_PAN 10			 // 10 bytes, less than 20 digits
 #define CE_MAX_CDOL 128			 // CDOL template max size in bytes
 #define CE_MAX_ICC 256			 // max byte buffer for ICC RSA key material

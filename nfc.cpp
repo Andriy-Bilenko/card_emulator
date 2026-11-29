@@ -223,52 +223,30 @@ bool nfcSetData(const uint8_t* apdu, size_t apduLen) {
 			(unsigned)CE_MAX_APDU_REC);
 		return false;
 	}
-	const size_t kSingleMax = 253;
-	const size_t kChunk = 128;
-	uint8_t frame[1 + 253];
-
-	if (apduLen <= kSingleMax) {
-		frame[0] = 0x8E;
-		memcpy(frame + 1, apdu, apduLen);
-		uint8_t flen = (uint8_t)(apduLen + 1);
-		bool ok = false;
-		for (uint8_t t = 0; t < 5; t++) {
-			if (nfc.setDataTarget(frame, flen)) {
-				ok = true;
-				break;
-			}
+	/* One TgSetData (0x8E). The PN532 splits I-blocks on the air from the
+	 * reader's frame size. Command 0x94 is TgSetMetaData: the chip rejects
+	 * it in this card mode, so a 255-byte answer never left the radio.
+	 * Answers of 253 bytes or less stay on the normal host frame. A longer
+	 * answer is still one 0x8E; the library sends it as an extended frame. */
+	uint8_t frame[1 + CE_MAX_APDU_REC];
+	frame[0] = 0x8E;
+	memcpy(frame + 1, apdu, apduLen);
+	const uint16_t flen = (uint16_t)(apduLen + 1);
+	bool ok = false;
+	for (uint8_t t = 0; t < 5; t++) {
+		if (nfc.setDataTarget(frame, flen)) {
+			ok = true;
+			break;
 		}
-		if (!ok) {
-			log("TgSetData FAIL len=%u cmd=8E", (unsigned)apduLen);
-			return false;
-		}
-		if (apduLen > 2) log("TgSetData ok len=%u", (unsigned)apduLen);
-		return true;
 	}
-
-	size_t off = 0;
-	while (off < apduLen) {
-		size_t n = apduLen - off;
-		if (n > kChunk) n = kChunk;
-		bool last = (off + n >= apduLen);
-		frame[0] = last ? 0x8E : 0x94;
-		memcpy(frame + 1, apdu + off, n);
-		uint8_t flen = (uint8_t)(n + 1);
-		bool ok = false;
-		for (uint8_t t = 0; t < 5; t++) {
-			if (nfc.setDataTarget(frame, flen)) {
-				ok = true;
-				break;
-			}
-		}
-		if (!ok) {
-			log("TgSetData FAIL len=%u off=%u cmd=%02X", (unsigned)apduLen,
-				(unsigned)off, frame[0]);
-			return false;
-		}
-		off += n;
+	if (!ok) {
+		log("TgSetData FAIL len=%u cmd=8E", (unsigned)apduLen);
+		return false;
 	}
-	log("TgSetData ok len=%u (chained)", (unsigned)apduLen);
+	if (apduLen > 253)
+		log("TgSetData ok len=%u (extended)", (unsigned)apduLen);
+	else if (apduLen > 2)
+		log("TgSetData ok len=%u", (unsigned)apduLen);
 	return true;
 #endif
 }

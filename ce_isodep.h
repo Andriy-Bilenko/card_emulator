@@ -6,8 +6,9 @@
 
 /*
  * Soft ISO-DEP over TgGetInitiatorCommand / TgResponseToInitiator.
- * Required for R-APDU >253 (Visa fDDA GPO 255, issuer cert READ 256):
- * PN532 TgSetData host frame max is 253; TgSetMetaData is DEP-only.
+ * Host card mode. The chip's own card mode sends one TgSetData; a normal
+ * host frame holds 253 bytes and a longer answer uses the extended frame.
+ * TgSetMetaData (0x94) is not a way to continue a card answer.
  */
 
 /* Override INF (e.g. 64) to force TX chaining in tests; 0 = FSD-derived. */
