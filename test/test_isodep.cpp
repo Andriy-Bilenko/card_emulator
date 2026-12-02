@@ -122,6 +122,41 @@ TEST_F(Isodep, DeselectEndsSession) {
   EXPECT_EQ(n, 0);
 }
 
+TEST_F(Isodep, DeselectWithCidRepliesWithCid) {
+  activate(H("E081")); // CID 1
+  dev.pushRx(blk(0xCA, H("01")));
+  uint8_t cmd[64];
+  uint16_t n = sizeof(cmd);
+  EXPECT_FALSE(ceIsodepRecvApdu(cmd, &n, 1000));
+  EXPECT_TRUE(ceIsodepRfDead());
+  ASSERT_FALSE(dev.tx.empty());
+  EXPECT_EQ(dev.tx.back(), H("CA01"));
+}
+
+TEST_F(Isodep, DuplicateChainedIBlockIsAckedAgain) {
+  activate();
+  dev.pushRx(blk(0x12, Bytes(10, 0xAA)));
+  dev.pushRx(blk(0x12, Bytes(10, 0xAA))); // reader missed our R(ACK)
+  dev.pushRx(blk(0x03, Bytes(5, 0xBB)));
+  uint8_t cmd[64];
+  uint16_t n = sizeof(cmd);
+  ASSERT_TRUE(ceIsodepRecvApdu(cmd, &n, 1000));
+  EXPECT_EQ(n, 15); // the duplicate was not appended
+  ASSERT_EQ(dev.tx.size(), 2u);
+  EXPECT_EQ(dev.tx[0], H("A2"));
+  EXPECT_EQ(dev.tx[1], H("A2"));
+}
+
+TEST_F(Isodep, DuplicateChainedIBlockAckFailureAborts) {
+  activate();
+  dev.pushRx(blk(0x12, Bytes(10, 0xAA)));
+  dev.pushRx(blk(0x12, Bytes(10, 0xAA)));
+  dev.txResults = {true, false};
+  uint8_t cmd[64];
+  uint16_t n = sizeof(cmd);
+  EXPECT_FALSE(ceIsodepRecvApdu(cmd, &n, 1000));
+}
+
 TEST_F(Isodep, DuplicateIBlockIsNotReassembled) {
   activate();
   dev.pushRx(blk(0x02, H("00A4")));
@@ -202,8 +237,9 @@ TEST_F(Isodep, FrameWithCidButNoCidByteIsIgnored) {
 
 TEST_F(Isodep, ReceiveOverflowAndTruncation) {
   activate();
-  for (int i = 0; i < 3; i++)
-    dev.pushRx(blk(0x12, Bytes(250, 1)));
+  dev.pushRx(blk(0x12, Bytes(250, 1))); // block 0
+  dev.pushRx(blk(0x13, Bytes(250, 1))); // block 1
+  dev.pushRx(blk(0x12, Bytes(250, 1))); // block 0 again, new data
   uint8_t cmd[600];
   uint16_t n = sizeof(cmd);
   EXPECT_FALSE(ceIsodepRecvApdu(cmd, &n, 1000)); // 750 > 512

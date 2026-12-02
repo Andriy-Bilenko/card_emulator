@@ -222,6 +222,50 @@ TEST_F(Profile, UnpackV9DiscoverFfiMigratesTo9F71) {
   EXPECT_EQ(p->apps[0].ffi[1], 0);
 }
 
+TEST_F(Profile, UnpackRejectsMoreObjectsThanTheAppHolds) {
+  BlobSpec s = fullSpec();
+  s.version = 8;
+  for (int i = 0; i < CE_MAX_OBJS + 1; i++) {
+    Bytes one = H("DF0100"); // tag DF01, empty value
+    s.apps[0].df3f.insert(s.apps[0].df3f.end(), one.begin(), one.end());
+  }
+  EXPECT_FALSE(unpack(buildBlob(s), prof()));
+  s.apps[0].df3f.resize(3 * CE_MAX_OBJS); // exactly full
+  EXPECT_TRUE(unpack(buildBlob(s), prof()));
+}
+
+TEST_F(Profile, UnpackRejectsObjectsBeyondThePool) {
+  // v10: one value does not fit the pool
+  BlobSpec s = fullSpec();
+  s.apps[0].objs.push_back({0x9F99, CE_OBJ_GPO, Bytes(CE_MAX_OBJ_POOL + 1, 1)});
+  EXPECT_FALSE(unpack(buildBlob(s), prof()));
+  s.apps[0].objs[0].val.resize(CE_MAX_OBJ_POOL);
+  EXPECT_TRUE(unpack(buildBlob(s), prof()));
+  // v9: the slots together do not fit
+  s = fullSpec();
+  s.version = 9;
+  s.apps[0].df3f = Bytes(CE_MAX_OBJ_POOL, 1);
+  s.apps[0].pcii = H("000100");
+  EXPECT_FALSE(unpack(buildBlob(s), prof()));
+  s.apps[0].pcii.clear();
+  s.apps[0].mobileCvm = H("3F0300");
+  EXPECT_FALSE(unpack(buildBlob(s), prof()));
+  s.apps[0].mobileCvm.clear();
+  EXPECT_TRUE(unpack(buildBlob(s), prof()));
+}
+
+TEST_F(Profile, UnpackV9DiscoverFfiMigrationNeedsRoomInThePool) {
+  BlobSpec s;
+  s.version = 9;
+  AppSpec a;
+  a.aid = H("A0000001524010");
+  a.flags = CE_FLAG_HAS_IMK | CE_FLAG_HAS_LIVE_AC | CE_FLAG_HAS_IAD;
+  a.ffi = H("20800000");
+  a.df3f = Bytes(CE_MAX_OBJ_POOL, 1);
+  s.apps = {a};
+  EXPECT_FALSE(unpack(buildBlob(s), prof()));
+}
+
 TEST_F(Profile, UnpackV10RejectsBadWhere) {
   BlobSpec s = fullSpec();
   s.apps[0].objs.push_back({0x9F99, 0, H("01")});
@@ -317,11 +361,21 @@ TEST_F(Profile, UnpackRejectsOversizedFields) {
 }
 
 TEST_F(Profile, EveryTruncationOfAValidBlobIsRejected) {
-  Bytes good = buildBlob(fullSpec());
-  CeProfile *p = prof();
-  ASSERT_TRUE(unpack(good, p));
-  for (size_t n = 0; n < good.size(); n++) {
-    EXPECT_FALSE(ceProfileUnpack(good.data(), n, p)) << "len=" << n;
+  for (uint8_t ver = CE_PROF_VERSION_MIN; ver <= CE_PROF_VERSION; ver++) {
+    BlobSpec s = fullSpec();
+    s.version = ver;
+    for (AppSpec &a : s.apps) {
+      a.df3f = H("DF3F0401020304"); // valid BER for v8, plain bytes for v9
+      a.pcii = H("000100");
+      a.mobileCvm = H("3F0300");
+      a.objs.push_back({0x9F99, CE_OBJ_GPO, H("01")});
+    }
+    Bytes good = buildBlob(s);
+    CeProfile *p = prof();
+    ASSERT_TRUE(unpack(good, p)) << "version " << (int)ver;
+    for (size_t n = 0; n < good.size(); n++)
+      EXPECT_FALSE(ceProfileUnpack(good.data(), n, p))
+          << "version " << (int)ver << " len=" << n;
   }
 }
 

@@ -224,7 +224,6 @@ static bool handleInternalAuth(CeApp *a, const uint8_t *cmd, uint8_t cmdLen) {
 static bool handleApdu(CeProfile *p, const uint8_t *cmd, uint8_t cmdLen) {
   if (cmdLen < 4)
     return reply(SW_6700, sizeof(SW_6700));
-  /* Book 3 Table 4: Class not supported -> 6E00 (firmware + host). */
   if (cmd[0] != 0x00 && cmd[0] != 0x80)
     return reply(SW_6E00, sizeof(SW_6E00));
 
@@ -294,8 +293,6 @@ static bool handleApdu(CeProfile *p, const uint8_t *cmd, uint8_t cmdLen) {
           break;
         }
       }
-      /* Partial select (ASI): terminal AID is a prefix of card AID -
-       * common for Amex A00000002501 -> ...010403 on stock Pin lists. */
       if (!matched && lc >= 5) {
         for (uint8_t i = 0; i < p->numApps; i++) {
           CeApp *a = &p->apps[i];

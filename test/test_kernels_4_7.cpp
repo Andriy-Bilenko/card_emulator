@@ -330,7 +330,7 @@ TEST(Kernel6Discover, Test2DciDf3fKindaLiveGpo) {
   /* TEST2 Kind-A from DCI_DF3F_v4: EMV AFL + Storage Data Element value. */
   resetAll();
   CeProfile *p = newProfile();
-  ASSERT_TRUE(loadKitBlob("DCI_DF3F_v4_kinda", p));
+  ASSERT_TRUE(loadKitBlob("DCI_DF3F_v4", p));
   CeApp *a = &p->apps[0];
   EXPECT_EQ(a->objN, 2);
   EXPECT_EQ(a->objTag[0], 0xDF3F);
@@ -357,7 +357,7 @@ TEST(Kernel6Discover, Test2DciDf3fKindaLiveGpo) {
 TEST(Kernel6Discover, Test2DciNoDf3fKindaLiveGpo) {
   resetAll();
   CeProfile *p = newProfile();
-  ASSERT_TRUE(loadKitBlob("DCI_NO_DF3F_v4_kinda", p));
+  ASSERT_TRUE(loadKitBlob("DCI_NO_DF3F_v4", p));
   CeApp *a = &p->apps[0];
   EXPECT_EQ(a->objN, 1);
   EXPECT_EQ(a->objTag[0], 0x9F71);
@@ -384,6 +384,27 @@ TEST(Kernel6Discover, LiveGpoExtrasOverflowRefuses) {
   a->objN = (uint8_t)(i + 1);
   ASSERT_EQ(apdu(p, selectAid(*a)).sw(), 0x9000);
   EXPECT_EQ(apdu(p, gpoEmpty()).sw(), 0x6985);
+}
+
+TEST(Kernel6Discover, LiveGpoAnswerLengthMustFitOneByte) {
+  // 77 body + 3 header bytes + SW must stay within 255 bytes
+  for (size_t target : {250u, 251u, 256u}) {
+    resetAll();
+    CeProfile *p = newProfile();
+    ASSERT_TRUE(loadKitBlob("Discover_Card03", p));
+    CeApp *a = &p->apps[0];
+    ASSERT_EQ(apdu(p, selectAid(*a)).sw(), 0x9000);
+    Rapdu plain = apdu(p, gpoEmpty());
+    ASSERT_EQ(plain.sw(), 0x9000);
+    ASSERT_TRUE(padGpoObjects(a, target - gpoBodyLen(plain)));
+    Rapdu r = apdu(p, gpoEmpty());
+    if (target == 250) {
+      ASSERT_EQ(r.sw(), 0x9000);
+      EXPECT_EQ(r.v.size(), 255u);
+    } else {
+      EXPECT_EQ(r.hex(), "6985") << target;
+    }
+  }
 }
 
 TEST(Kernel6Discover, LiveGpoFailsWithoutTrack2) {
@@ -641,7 +662,7 @@ TEST(Kernel6Discover, GeneratedCard01MultiWithIadGpoOk) {
 TEST(Kernel4Amex, NegEp001CdaWithoutIccRefuses) {
   resetAll();
   CeProfile *p = newProfile();
-  ASSERT_TRUE(loadKitBlob("NEG_Amex_XP_EP001_CDA_no_ICC", p));
+  ASSERT_TRUE(loadKitBlob("TEST_Amex_XP_EP001_CDA_no_ICC", p));
   CeApp *a = &p->apps[0];
   EXPECT_FALSE(a->flags & CE_FLAG_HAS_ICC);
   ASSERT_EQ(apdu(p, selectAid(*a)).sw(), 0x9000);
@@ -654,7 +675,7 @@ TEST(Kernel4Amex, NegEp001CdaWithoutIccRefuses) {
 TEST(Kernel5Jcb, NegTciACdaWithoutIccRefuses) {
   resetAll();
   CeProfile *p = newProfile();
-  ASSERT_TRUE(loadKitBlob("NEG_JCB_TCI_A_CDA_no_ICC", p));
+  ASSERT_TRUE(loadKitBlob("TEST_JCB_TCI_A_CDA_no_ICC", p));
   CeApp *a = &p->apps[0];
   EXPECT_FALSE(a->flags & CE_FLAG_HAS_ICC);
   Bytes aip;
@@ -669,7 +690,7 @@ TEST(Kernel5Jcb, NegTciACdaWithoutIccRefuses) {
 
 TEST(Kernel6Discover, NegCard25MissingTrack2OrZeroCprRefuse) {
   for (const char *stem :
-       {"NEG_Discover_Card25_no_Track2", "NEG_Discover_Card25_zero_CPR"}) {
+       {"TEST_Discover_Card25_no_Track2", "TEST_Discover_Card25_zero_CPR"}) {
     resetAll();
     CeProfile *p = newProfile();
     ASSERT_TRUE(loadKitBlob(stem, p)) << stem;

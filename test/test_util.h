@@ -211,6 +211,27 @@ bool recoverSig(const CeApp *a, const Bytes &sig, Bytes *plain);
 /* SHA-1 helper for SDAD checks. */
 Bytes sha1(const Bytes &in);
 
+/* Length of the 77 body in a GPO answer (SW included in `r`). */
+inline size_t gpoBodyLen(const Rapdu &r) {
+  return r.v.size() - 2 - (r.v[1] == 0x81 ? 3 : 2);
+}
+
+/* Fill the free object slots with live-GPO objects (2-byte tags) so the 77
+ * body grows by exactly `extra` bytes. */
+inline bool padGpoObjects(CeApp *a, size_t extra) {
+  const size_t k = CE_MAX_OBJS - a->objN;
+  if (!k || extra < 3 * k)
+    return false;
+  const size_t values = extra - 3 * k;
+  for (size_t i = 0; i < k; i++) {
+    Bytes v(values / k + (i + 1 == k ? values % k : 0), 0x5A);
+    if (!ceAppAddObj(a, (uint16_t)(0xDF01 + i), CE_OBJ_GPO, v.data(),
+                     (uint8_t)v.size()))
+      return false;
+  }
+  return true;
+}
+
 /* Load a kit blob; returns false (and the test should skip) if missing. */
 bool loadKitBlob(const char *name, CeProfile *p);
 

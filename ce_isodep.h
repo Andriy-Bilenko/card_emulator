@@ -11,9 +11,6 @@
 
 /*
  * Soft ISO-DEP over TgGetInitiatorCommand / TgResponseToInitiator.
- * Host card mode. The chip's own card mode sends one TgSetData, a normal
- * host frame holds 253 bytes and a longer answer uses the extended frame.
- * TgSetMetaData (0x94) is not a way to continue a card answer
  */
 
 /* Override INF (e.g. 64) to force TX chaining in tests, 0 = FSD-derived */

@@ -104,6 +104,17 @@ TEST_F(GenAc, ArqcWithCdaHonoursP1) {
   EXPECT_FALSE(tlvGet(r.v, 0x9F26)); // AC inside SDAD when CDA
 }
 
+TEST_F(GenAc, CdaSignatureThatDoesNotFitTheAnswerRefuses) {
+  setRsaKey(a, 240);
+  EXPECT_EQ(genac(0x90, kCdolData).hex(), "6985");
+}
+
+TEST_F(GenAc, ObjectsThatDoNotFitTheClearTextRefuse) {
+  Bytes big(90, 0x5A);
+  ASSERT_TRUE(ceAppAddObj(a, 0xDF01, CE_OBJ_GENAC, big.data(), 90));
+  EXPECT_EQ(genac(0x80, kCdolData).hex(), "6985");
+}
+
 TEST_F(GenAc, RejectsBadRequests) {
   EXPECT_EQ(apdu(p, H("80AE8000")).hex(), "6985");     // no Lc/data
   EXPECT_EQ(apdu(p, H("80AE800000")).hex(), "6985");   // Lc = 0

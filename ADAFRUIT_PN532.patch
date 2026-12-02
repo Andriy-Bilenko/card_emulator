@@ -20,12 +20,12 @@
    bool writeGPIO(uint8_t pinstate);
    uint8_t readGPIO(void);
    bool setPassiveActivationRetries(uint8_t maxRetries);
-+  /* Flags bit5=fISO14443-4_PICC; clear it for software ISO-DEP. */
++  /* Flags bit5=fISO14443-4_PICC; clear it for software ISO-DEP */
 +  bool setParameters(uint8_t flags);
  
    // ISO14443A functions
    bool readPassiveTargetID(
-@@ -169,9 +171,21 @@
+@@ -169,9 +171,15 @@
    bool inDataExchange(uint8_t *send, uint8_t sendLength, uint8_t *response,
                        uint8_t *responseLength);
    bool inListPassiveTarget();
@@ -34,28 +34,22 @@
 -  uint8_t setDataTarget(uint8_t *cmd, uint8_t cmdlen);
 +  uint8_t AsTarget(uint16_t timeout = 30000);
 +  uint8_t getDataTarget(uint8_t *cmd, uint8_t *cmdlen, uint16_t timeout = 8000);
-+  /* cmd[0]=0x8E (TgSetData), cmdlen = 1 + DataOut (DataOut ≤262). */
 +  uint8_t setDataTarget(uint8_t *cmd, uint16_t cmdlen);
-+  /* Raw target frames for software ISO-DEP (InCommand / TgResponse ≤262). */
 +  bool tgGetInitiatorCommand(uint8_t *buf, uint16_t *len, uint16_t timeout = 5000);
 +  bool tgResponseToInitiator(const uint8_t *buf, uint16_t len);
-+  /* Pop InitiatorCommand buffered by AsTarget (RATS or first I-block). */
-+  bool tgPopPending(uint8_t *buf, uint16_t *len);
-+  /* Last raw-target error: 0=ok 1=ack/timeout 2=bad frame 3=bad rsp
-+   * 4=PN532 status 5=empty. Status byte via tgLastStatus(). */
-+  uint8_t tgLastErr() const { return _tgLastErr; }
++  bool tgPopPending(uint8_t *buf, uint16_t *len); // Pop InitiatorCommand buffered by AsTarget (RATS or first I-block)
++  uint8_t tgLastErr() const { return _tgLastErr; } // 0=ok 1=ack/timeout 2=bad frame 3=bad rsp 4=PN532 status 5=empty. Status byte via tgLastStatus()
 +  uint8_t tgLastStatus() const { return _tgLastStatus; }
-+  // Drain host←PN532 frames after sendCommandCheckAck (e.g. SetParameters).
 +  void readdata(uint8_t *buff, uint16_t n);
  
    // Mifare Classic functions
    bool mifareclassic_IsFirstBlock(uint32_t uiBlock);
-@@ -205,10 +219,13 @@
+@@ -205,10 +213,13 @@
    int8_t _uidLen;      // uid len
    int8_t _key[6];      // Mifare Classic key
    int8_t _inListedTag; // Tg number of inlisted tag.
 -
-+  // First C-APDU if present in TgInitAsTarget (skip RATS 0xE0).
++  // First C-APDU if present in TgInitAsTarget (skip RATS 0xE0)
 +  uint8_t _tgPendingLen = 0;
 +  uint8_t _tgPending[250];
 +  uint8_t _tgLastErr = 0;
@@ -69,18 +63,16 @@
    bool readack();
 --- a/Adafruit_PN532.cpp
 +++ b/Adafruit_PN532.cpp
-@@ -75,7 +75,9 @@
+@@ -75,7 +75,7 @@
  #define PN532DEBUGPRINT Serial ///< Fixed name for debug Serial instance
  // #define PN532DEBUGPRINT SerialUSB ///< Fixed name for debug Serial instance
  
 -#define PN532_PACKBUFFSIZ 64                ///< Packet buffer size in bytes
-+// EMV READ RECORD can be ~170B+SW. 255 is max for uint8_t readdata length.
-+// (Earlier "255 desync" was confused with the sizeof->0 bug + missing T=CL.)
-+#define PN532_PACKBUFFSIZ 300               ///< Packet buffer (raw ISO-DEP frames)
++#define PN532_PACKBUFFSIZ 300               ///< Packet buffer size in bytes (raw ISO-DEP frames)
  byte pn532_packetbuffer[PN532_PACKBUFFSIZ]; ///< Packet buffer used in various
                                              ///< transactions
  
-@@ -320,7 +322,7 @@
+@@ -320,7 +320,7 @@
  */
  /**************************************************************************/
  // default timeout of one second
@@ -89,11 +81,11 @@
                                           uint16_t timeout) {
  
    // I2C works without using IRQ pin by polling for RDY byte
-@@ -510,6 +512,20 @@
+@@ -510,6 +510,20 @@
  
  /**************************************************************************/
  /*!
-+    @brief  SetParameters (0x12). Clear bit5 to disable HW ISO14443-4 PICC.
++    @brief  SetParameters (0x12). Clear bit5 to disable HW ISO14443-4 PICC
 +*/
 +/**************************************************************************/
 +bool Adafruit_PN532::setParameters(uint8_t flags) {
@@ -110,28 +102,25 @@
      Sets the MxRtyPassiveActivation byte of the RFConfiguration register
  
      @param  maxRetries    0xFF to wait forever, 0x00..0xFE to timeout
-@@ -624,6 +640,9 @@
+@@ -624,6 +638,8 @@
    if (pn532_packetbuffer[7] != 1)
      return 0;
  
-+  // Required for inDataExchange() after readPassiveTargetID().
 +  _inListedTag = pn532_packetbuffer[8];
 +
    uint16_t sens_res = pn532_packetbuffer[9];
    sens_res <<= 8;
    sens_res |= pn532_packetbuffer[10];
-@@ -650,6 +669,10 @@
+@@ -650,6 +666,8 @@
    PN532DEBUGPRINT.println();
  #endif
  
-+  // Capture SAK for callers that peek via a side channel (bridge sketch).
-+  // Stored in unused packet tail so sketches can re-read if needed.
 +  (void)sens_res;
 +
    return 1;
  }
  
-@@ -671,31 +694,38 @@
+@@ -671,31 +689,35 @@
  #ifdef PN532DEBUG
      PN532DEBUGPRINT.println(F("APDU length too long for packet buffer"));
  #endif
@@ -142,15 +131,12 @@
  
    pn532_packetbuffer[0] = 0x40; // PN532_COMMAND_INDATAEXCHANGE;
 -  pn532_packetbuffer[1] = _inListedTag;
-+  // Tg is almost always 1 after a single-card InListPassiveTarget.
-+  // Fall back to 1 if _inListedTag was never set (0 / -1).
 +  pn532_packetbuffer[1] = (_inListedTag > 0) ? (uint8_t)_inListedTag : 1;
    for (i = 0; i < sendLength; ++i) {
      pn532_packetbuffer[i + 2] = send[i];
    }
  
 -  if (!sendCommandCheckAck(pn532_packetbuffer, sendLength + 2, 1000)) {
-+  // Longer timeout: first InDataExchange also performs RATS/ATS for T=CL.
 +  if (!sendCommandCheckAck(pn532_packetbuffer, sendLength + 2, 2000)) {
  #ifdef PN532DEBUG
      PN532DEBUGPRINT.println(F("Could not send APDU"));
@@ -174,7 +160,7 @@
  
    if (pn532_packetbuffer[0] == 0 && pn532_packetbuffer[1] == 0 &&
        pn532_packetbuffer[2] == 0xff) {
-@@ -703,39 +733,59 @@
+@@ -703,39 +725,56 @@
      if (pn532_packetbuffer[4] != (uint8_t)(~length + 1)) {
  #ifdef PN532DEBUG
        PN532DEBUGPRINT.println(F("Length check invalid"));
@@ -194,7 +180,6 @@
 +        PN532DEBUGPRINT.print(F("InDataExchange status error: "));
 +        PN532DEBUGPRINT.println(status, HEX);
  #endif
-+        // Surface PN532 status byte to caller for logging.
 +        if (*responseLength > 0) {
 +          response[0] = status;
 +          *responseLength = 1;
@@ -203,7 +188,6 @@
        }
  
 -      length -= 3;
-+      // length = TFI(1)+CMD(1)+STATUS(1)+APDU...
 +      if (length < 3) {
 +        *responseLength = 0;
 +        return false;
@@ -214,7 +198,6 @@
 -        length = *responseLength; // silent truncation...
 +        length = *responseLength;
 +      }
-+      // Stay inside packet buffer (preamble 0..7, data at 8+)
 +      if (length > (uint8_t)(PN532_PACKBUFFSIZ - 8)) {
 +        length = (uint8_t)(PN532_PACKBUFFSIZ - 8);
        }
@@ -241,7 +224,7 @@
      return false;
    }
  }
-@@ -1599,30 +1649,25 @@
+@@ -1599,30 +1638,25 @@
      @param  n         Number of bytes to be read
  */
  /**************************************************************************/
@@ -282,7 +265,7 @@
  }
  
  /**************************************************************************/
-@@ -1635,14 +1680,15 @@
+@@ -1635,14 +1669,15 @@
               -setDataTarget
  */
  /**************************************************************************/
@@ -296,25 +279,25 @@
 -      0xdc, 0x44, 0x20, // NFCID1T
 -      0x60,             // SEL_RES
 +      // 0x00 = allow passive DEP/PICC (0x05 PICC-only missed some POS stacks)
-+      0x00,
++      0x00,             // allow passive DEP/PICC
 +      0x04, 0x00,       // SENS_RES / ATQA (common Type A)
 +      0xA2, 0x3D, 0x05, // NFCID1t
 +      0x20,             // SEL_RES / SAK: ISO14443-4 compliant
        0x01, 0xfe, // NFCID2T MUST START WITH 01fe - FELICA PARAMS - POL_RES
        0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xc0,
        0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, // PAD
-@@ -1652,14 +1698,148 @@
-       0x0d, 0x52, 0x46, 0x49, 0x44, 0x49, 0x4f,
-       0x74, 0x20, 0x50, 0x4e, 0x35, 0x33, 0x32 // HISTORICAL BYTES
+@@ -1652,14 +1687,145 @@
+-      0x0d, 0x52, 0x46, 0x49, 0x44, 0x49, 0x4f,
+-      0x74, 0x20, 0x50, 0x4e, 0x35, 0x33, 0x32 // HISTORICAL BYTES
++      0x0e, 0x41, 0x6E, 0x64, 0x72, 0x69, 0x69, 0x20,
++      0x42, 0x69, 0x6C, 0x65, 0x6E, 0x6B, 0x6F // HISTORICAL BYTES
    };
 -  if (!sendCommandCheckAck(target, sizeof(target)))
-+  // Default 30s; card_emulator uses short timeouts so MODE flips can land.
 +  if (!sendCommandCheckAck(target, sizeof(target), timeout))
      return false;
  
 -  // read data packet
 -  readdata(pn532_packetbuffer, 8);
-+  // TgInitAsTarget response: D5 8D Mode [InitiatorCommand...]
 +  _tgPendingLen = 0;
 +  memset(pn532_packetbuffer, 0, PN532_PACKBUFFSIZ);
 +  readdata(pn532_packetbuffer, PN532_PACKBUFFSIZ);
@@ -329,7 +312,7 @@
 +      pn532_packetbuffer[6] != 0x8D)
 +    return false;
 +
-+  // Buffer InitiatorCommand (RATS when HW PICC ISO-DEP off, or first I-block).
++  // Buffer InitiatorCommand (RATS when HW PICC ISO-DEP off, or first I-block)
 +  if (length > 3) {
 +    uint8_t initLen = (uint8_t)(length - 3);
 +    if (initLen > sizeof(_tgPending))
@@ -354,7 +337,7 @@
 +
 +/**************************************************************************/
 +/*!
-+    @brief  TgGetInitiatorCommand - raw frame from PCD (software ISO-DEP).
++    @brief  TgGetInitiatorCommand - raw frame from PCD (software ISO-DEP)
 +*/
 +/**************************************************************************/
 +bool Adafruit_PN532::tgGetInitiatorCommand(uint8_t *buf, uint16_t *len,
@@ -382,13 +365,13 @@
 +  }
 +
 +  uint16_t dataOff;
-+  uint16_t bodyLen; /* TFI + PD0.. */
++  uint16_t bodyLen;
 +  if (pn532_packetbuffer[3] == 0xff && pn532_packetbuffer[4] == 0xff) {
 +    bodyLen = ((uint16_t)pn532_packetbuffer[5] << 8) | pn532_packetbuffer[6];
-+    dataOff = 8; /* D5 at 8 after LENM LENL LCS */
++    dataOff = 8;
 +  } else {
 +    bodyLen = pn532_packetbuffer[3];
-+    dataOff = 5; /* D5 at 5 */
++    dataOff = 5;
 +  }
 +
 +  if (pn532_packetbuffer[dataOff] != PN532_PN532TOHOST ||
@@ -399,11 +382,10 @@
 +  uint8_t status = pn532_packetbuffer[dataOff + 2];
 +  _tgLastStatus = status;
 +  if ((status & 0x3F) != 0x00) {
-+    _tgLastErr = 4; /* PN532 status: 0x29 released, etc. */
++    _tgLastErr = 4;
 +    return false;
 +  }
 +
-+  /* body = D5 89 Status InCommand[] -> InCommand len = bodyLen - 3 */
 +  if (bodyLen < 3) {
 +    _tgLastErr = 5;
 +    return false;
@@ -423,7 +405,7 @@
 +
 +/**************************************************************************/
 +/*!
-+    @brief  TgResponseToInitiator - raw frame to PCD (software ISO-DEP).
++    @brief  TgResponseToInitiator - raw frame to PCD (software ISO-DEP)
 +*/
 +/**************************************************************************/
 +bool Adafruit_PN532::tgResponseToInitiator(const uint8_t *buf, uint16_t len) {
@@ -457,7 +439,7 @@
  }
  /**************************************************************************/
  /*!
-@@ -1670,28 +1850,49 @@
+@@ -1670,28 +1836,43 @@
      @return  true on success, false otherwise.
  */
  /**************************************************************************/
@@ -478,25 +460,19 @@
 -  pn532_packetbuffer[0] = 0x86;
 -  if (!sendCommandCheckAck(pn532_packetbuffer, 1, 1000)) {
 -    PN532DEBUGPRINT.println(F("Error en ack"));
-+  pn532_packetbuffer[0] = 0x86; // TgGetData
-+  // Default 8s for POS pauses; card_emulator may use shorter for MODE polling.
++  pn532_packetbuffer[0] = 0x86;
 +  if (!sendCommandCheckAck(pn532_packetbuffer, 1, timeout)) {
-+    // Do not Serial.print here - CDC delay blows FWT on the next retry.
      return false;
    }
  
 -  // read data packet
 -  readdata(pn532_packetbuffer, 64);
-+  // Full packbuf - 64 was truncating longer C-APDUs (e.g. GENERATE AC).
-+  // Frame: ... LEN LCS D5 87 STATUS DATA... -> STATUS at 7, DATA at 8.
-+  // LEN = TFI+CMD+STATUS+DATA -> LEN-3 = DATA length (same as InDataExchange).
 +  memset(pn532_packetbuffer, 0, PN532_PACKBUFFSIZ);
 +  readdata(pn532_packetbuffer, PN532_PACKBUFFSIZ);
 +  if (pn532_packetbuffer[3] < 3) {
 +    *cmdlen = 0;
 +    return false;
 +  }
-+  // TgGetData status != 0 -> timeout / released / error.
 +  if (pn532_packetbuffer[6] == 0x87 && pn532_packetbuffer[7] != 0x00) {
 +    *cmdlen = 0;
 +    return false;
@@ -520,7 +496,7 @@
  }
  
  /**************************************************************************/
-@@ -1703,24 +1904,20 @@
+@@ -1703,24 +1884,17 @@
      @return  true on success, false otherwise.
  */
  /**************************************************************************/
@@ -530,9 +506,6 @@
 -
 -  if (!sendCommandCheckAck(cmd, cmdlen))
 +uint8_t Adafruit_PN532::setDataTarget(uint8_t *cmd, uint16_t cmdlen) {
-+  // PICC ISO-DEP: TgSetData only (0x8E). TgSetMetaData (0x94) is DEP-only and
-+  // returns syntax error while activated as ISO14443-4 PICC (NXP UM #7.3.18).
-+  // DataOut ≤262; PN532 does RF I-block chaining from FSD automatically.
 +  if (cmdlen < 1 || cmd[0] != 0x8E || cmdlen > 263)
 +    return false;
 +  if (!sendCommandCheckAck(cmd, cmdlen, 2000))
@@ -556,16 +529,14 @@
  }
  
  /**************************************************************************/
-@@ -1732,89 +1929,54 @@
+@@ -1732,89 +1906,51 @@
      @param  cmdlen    Command length in bytes
  */
  /**************************************************************************/
 -void Adafruit_PN532::writecommand(uint8_t *cmd, uint8_t cmdlen) {
 +void Adafruit_PN532::writecommand(uint8_t *cmd, uint16_t cmdlen) {
-+  /* cmdlen = PD0..PDn only (excludes TFI). Body length = TFI + cmdlen. */
-+  const uint16_t bodyLen = (uint16_t)(cmdlen + 1); /* TFI + PD */
++  const uint16_t bodyLen = (uint16_t)(cmdlen + 1);
 +  const bool extended = bodyLen > 255;
-+  /* Max DataOut for TgSetData is 262 -> body ≤ 263; header ≤ 11 -> ~275. */
 +  uint8_t packet[280];
 +  uint16_t outLen = 0;
 +
@@ -615,7 +586,6 @@
 +  uint8_t checksum = PN532_PREAMBLE + PN532_STARTCODE1 + PN532_STARTCODE2;
 +
 +  if (extended) {
-+    /* 00 00 FF FF FF LENM LENL LCS TFI PD... DCS 00 */
 +    packet[outLen++] = 0xFF;
 +    packet[outLen++] = 0xFF;
 +    uint8_t lenm = (uint8_t)(bodyLen >> 8);

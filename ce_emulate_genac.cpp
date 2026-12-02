@@ -169,8 +169,11 @@ bool buildGenAc(CeApp *a, const uint8_t *cmd, uint8_t cmdLen, uint8_t *out,
     out[o++] = 0x81;
     out[o++] = (uint8_t)n;
   }
-  if (o + n + 2 > CE_MAX_APDU_REC)
+  if (o + n + 2 > CE_MAX_APDU_REC) {
+    log("ERR GENAC refuse: answer %u bytes does not fit buffer %u",
+        (unsigned)(o + n + 2), (unsigned)CE_MAX_APDU_REC);
     return false;
+  }
   memcpy(out + o, body, n);
   o += n;
   out[o++] = 0x90;

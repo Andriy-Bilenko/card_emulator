@@ -432,7 +432,7 @@ def test_pack_profile_errors():
         cip.pack_profile(p)
 
 
-# --------------------------------------------------------- summarize / golden
+# --------------------------------------------------------- summarize / expected values
 def test_summarize():
     p = _prof(flags=cip.FLAG_HAS_IMK, prio=b"\x01", aip=b"\x19\x80")
     p.apps[0].records = [cip.Record(1, 1, b"\x70\x00")]
@@ -441,7 +441,7 @@ def test_summarize():
     assert "IMK=yes" in s and "SFI1/rec1" in s and "PSE SFI1/rec2" in s
 
 
-def _golden_profile():
+def _offlinecam_profile():
     ssad = bytes([0x93, 0x40]) + b"\x01" * 0x40
     sfi2 = cip.Record(2, 1, b"\x57\x01\x00\x00\x00\x00\x00\x00\x00")
     sfi3 = cip.Record(3, 2, ssad)
@@ -453,8 +453,8 @@ def _golden_profile():
     return p
 
 
-def test_assert_offlinecam_goldens_ok():
-    cip.assert_offlinecam_goldens(_golden_profile())
+def test_assert_offlinecam_values_ok():
+    cip.assert_offlinecam_values(_offlinecam_profile())
 
 
 @pytest.mark.parametrize(
@@ -485,11 +485,11 @@ def test_assert_offlinecam_goldens_ok():
         ),
     ],
 )
-def test_assert_offlinecam_goldens_fail(mutate, msg):
-    p = _golden_profile()
+def test_assert_offlinecam_values_fail(mutate, msg):
+    p = _offlinecam_profile()
     mutate(p)
     with pytest.raises(AssertionError, match=msg):
-        cip.assert_offlinecam_goldens(p)
+        cip.assert_offlinecam_values(p)
 
 
 # ------------------------------------------------------------------ __main__
@@ -517,10 +517,10 @@ def test_main_reject(capsys, tmp_path):
     assert "REJECT" in capsys.readouterr().out
 
 
-def test_main_offlinecam_golden(capsys):
+def test_main_offlinecam_values(capsys):
     src = ROOT / "card_images" / "K2_PayPass" / "MC_repaired_OfflineCAM_04.xml"
     _run_main([str(src)])
-    assert "GOLDEN OfflineCAM_04 OK" in capsys.readouterr().out
+    assert "OfflineCAM_04 values OK" in capsys.readouterr().out
 
 
 def test_main_default_path(capsys, monkeypatch):

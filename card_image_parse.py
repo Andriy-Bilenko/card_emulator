@@ -1342,8 +1342,8 @@ def load_profile_bytes(xml_path: Path) -> Tuple[bytes, Profile]:
     return pack_profile(p), p
 
 
-def assert_offlinecam_goldens(prof: Profile) -> None:
-    """Hard checks for OfflineCAM_04 Collis semantics."""
+def assert_offlinecam_values(prof: Profile) -> None:
+    """Hard checks for the expected OfflineCAM_04 values."""
     ppse = prof.ppse
     if bytes.fromhex("8701019F2A0102") not in ppse:
         raise AssertionError(
@@ -1384,5 +1384,5 @@ if __name__ == "__main__":
     print(summarize(prof))
     print(f"profile_bytes={len(blob)}")
     if "OfflineCAM_04" in path.name:
-        assert_offlinecam_goldens(prof)
-        print("GOLDEN OfflineCAM_04 OK")
+        assert_offlinecam_values(prof)
+        print("OfflineCAM_04 values OK")

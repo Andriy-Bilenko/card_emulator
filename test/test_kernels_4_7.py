@@ -32,7 +32,7 @@ K6 = (
     _rglob("Discover_*.xml")
     + _rglob("COLLIS_Discover_*.xml")
     + _rglob("GENERATED_Discover_*.xml")
-    + _rglob("DCI_*_kinda.xml")
+    + _rglob("DCI_*.xml")
 )
 K6 = sorted(set(K6))
 K6_MS = [p for p in K6 if cip.load_profile_bytes(p)[1].apps[0].aip == b"\x00\x00"]
@@ -168,7 +168,7 @@ def test_force_aac_kit_flags():
 
 
 def test_test2_dci_df3f_storage_data_element():
-    blob, prof = cip.load_profile_bytes(_kit_xml("DCI_DF3F_v4_kinda"))
+    blob, prof = cip.load_profile_bytes(_kit_xml("DCI_DF3F_v4"))
     assert blob[4] == cip.VERSION == 10
     a = prof.apps[0]
     assert a.aid == bytes.fromhex("A0000001523010")
@@ -178,7 +178,7 @@ def test_test2_dci_df3f_storage_data_element():
         (0xDF3F, cip.WHERE_GPO, bytes(range(1, 0x73))),
         (0x9F71, cip.WHERE_GPO, bytes.fromhex("007F")),
     ]
-    _, prof2 = cip.load_profile_bytes(_kit_xml("DCI_NO_DF3F_v4_kinda"))
+    _, prof2 = cip.load_profile_bytes(_kit_xml("DCI_NO_DF3F_v4"))
     assert prof2.apps[0].objs == [(0x9F71, cip.WHERE_GPO, bytes.fromhex("007F"))]
 
 

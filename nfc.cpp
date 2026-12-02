@@ -227,11 +227,7 @@ bool nfcSetData(const uint8_t *apdu, size_t apduLen) {
         (unsigned)CE_MAX_APDU_REC);
     return false;
   }
-  /* One TgSetData (0x8E). The PN532 splits I-blocks on the air from the
-   * reader's frame size. Command 0x94 is TgSetMetaData: the chip rejects
-   * it in this card mode, so a 255-byte answer never left the radio.
-   * Answers of 253 bytes or less stay on the normal host frame. A longer
-   * answer is still one 0x8E; the library sends it as an extended frame. */
+
   uint8_t frame[1 + CE_MAX_APDU_REC];
   frame[0] = 0x8E;
   memcpy(frame + 1, apdu, apduLen);

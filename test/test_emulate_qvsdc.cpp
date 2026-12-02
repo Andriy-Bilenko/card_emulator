@@ -239,6 +239,32 @@ TEST_F(Qvsdc, OptionalFieldsWithoutAflAppearInGpo) {
   EXPECT_EQ(tag(r, 0x5F34), H("07"));
 }
 
+TEST_F(Qvsdc, AnswerLengthMustFitOneByte) {
+  // 77 body + 3 header bytes + SW must stay within 255 bytes
+  Rapdu plain = gpo(kTtqOnline);
+  ASSERT_EQ(plain.sw(), 0x9000);
+  size_t base = gpoBodyLen(plain);
+  ASSERT_TRUE(padGpoObjects(a, 250 - base));
+  Rapdu r = gpo(kTtqOnline);
+  ASSERT_EQ(r.sw(), 0x9000);
+  EXPECT_EQ(r.v.size(), 255u);
+  SetUp();
+  ASSERT_TRUE(padGpoObjects(a, 251 - base));
+  EXPECT_EQ(gpo(kTtqOnline).hex(), "6985");
+  SetUp();
+  ASSERT_TRUE(padGpoObjects(a, 256 - base)); // fills the builder buffer
+  EXPECT_EQ(gpo(kTtqOnline).hex(), "6985");
+}
+
+TEST_F(Qvsdc, AflRecordWithOversizeLengthEndsTheTrack2Search) {
+  setBlob(a->track2, &a->track2Len, H("4761739001010135D130220119559258"));
+  // 9F99 with a 2-byte length of 0x0100 cannot be walked further
+  setRecs({{{1, 1}, "70059F99820100"}});
+  Rapdu r = gpo(kTtqOnline);
+  ASSERT_EQ(r.sw(), 0x9000) << r.hex();
+  EXPECT_TRUE(tlvGet(r.v, 0x57)); // not found in the record -> sent in GPO
+}
+
 TEST_F(Qvsdc, MissingImkFailsGpo) {
   a->flags &= ~CE_FLAG_HAS_IMK;
   EXPECT_EQ(gpo(kTtqOnline).hex(), "6985");
@@ -526,6 +552,11 @@ TEST_F(Fdda, FailsWithoutUsableKey) {
   EXPECT_EQ(gpo(kTtqFdda).hex(), "6985");
   setRsaKey(a, 128);
   a->iccD[100] ^= 0x5A; // private exponent does not match modulus
+  EXPECT_EQ(gpo(kTtqFdda).hex(), "6985");
+}
+
+TEST_F(Fdda, SignatureThatDoesNotFitTheAnswerRefuses) {
+  setRsaKey(a, 240);
   EXPECT_EQ(gpo(kTtqFdda).hex(), "6985");
 }
 

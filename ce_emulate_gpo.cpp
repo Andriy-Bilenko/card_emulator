@@ -229,7 +229,8 @@ bool buildDpasGpo(CeApp *a, uint8_t *out, uint8_t *outLen) {
   if (n == 0 || n > sizeof(inner))
     return false;
   size_t o = putTlvL(out, CE_MAX_APDU_REC, 0, 0x77, inner, n);
-  if (o + 2 > CE_MAX_APDU_REC || o > 255)
+  /* the answer length travels in one byte: 77 TLV + SW must stay <= 255 */
+  if (o + 2 > CE_MAX_APDU_REC || o + 2 > UINT8_MAX)
     return false;
   out[o++] = 0x90;
   out[o++] = 0x00;

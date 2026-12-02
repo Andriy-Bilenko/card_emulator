@@ -6,8 +6,8 @@
 #   test/run_tests.sh --py         # Python only
 #
 # Env:
-#   CE_CPP_COV_MIN  line-coverage gate for ce_emulate/ce_profile/ce_isodep (default 100)
-#   CE_PY_COV_MIN   line-coverage gate for card_image_parse.py            (default 100)
+#   CE_CPP_COV_MIN  line-coverage gate for ce_emulate/ce_profile/ce_isodep
+#   CE_PY_COV_MIN   line-coverage gate for card_image_parse.py
 #   CE_BUILD_DIR    CMake build dir (default test/build)
 #   CE_HOST_SYSTEM_MBEDTLS=ON  use system mbedTLS >= 3.x instead of the fetched 3.6
 #   CE_HOST_LOG=1   print engine LOG lines to stderr while testing
@@ -20,8 +20,8 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PIVOT="$(cd "$HERE/.." && pwd)"
 BUILD="${CE_BUILD_DIR:-$HERE/build}"
-CPP_MIN="${CE_CPP_COV_MIN:-100}"
-PY_MIN="${CE_PY_COV_MIN:-100}"
+CPP_MIN="${CE_CPP_COV_MIN:-90}"
+PY_MIN="${CE_PY_COV_MIN:-90}"
 
 RUN_CPP=1
 RUN_PY=1

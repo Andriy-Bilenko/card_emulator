@@ -171,6 +171,6 @@ INSTANTIATE_TEST_SUITE_P(
                       "GENERATED_MC_MChip_relay_resistance",
                       "GENERATED_MC_MChip_on_device_CVM", "COLLIS_MC_MP_11",
                       "COLLIS_MC_PPC_MCD_11",
-                      "GENERATED_MC_plastic_Oshchad_debit_CDA",
+                      "MC_plastic_Oshchad_debit_CDA",
                       "MC_repaired_OfflineCAM_04",
-                      "GENERATED_Visa_plastic_Raif_debit_NonODA"));
+                      "Visa_plastic_Raif_debit_NonODA"));
