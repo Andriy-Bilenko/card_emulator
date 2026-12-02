@@ -19,7 +19,9 @@ card_images/TEST1/
 card_images/UNIQUE_BASES.md
 card_images/__init__.py
 card_images/paths.py
-docs/
+# EMVCo ToU: keep specification PDFs local-only (see also docs/.gitignore).
+# Track AI engineering knowledge under docs/ai/.
+docs/specs/
 evidence/
 logs/
 other/

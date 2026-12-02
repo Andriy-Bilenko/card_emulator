@@ -24,7 +24,7 @@ def app(
     keys="",
     rts="",
     extra="",
-    label="41 50 50",  # "APP" — 87/5F2D required; 50 optional (default if omitted)
+    label="41 50 50",  # "APP" - 87/5F2D required; 50 optional (default if omitted)
     prio="01",
     lang="65 6E",  # "en"
 ):
@@ -172,10 +172,18 @@ def test_mc_flags_and_field_truncation(tmp_path):
     a = parse(tmp_path, card(app(data=data, keys=keys))).apps[0]
     assert len(a.cardholder) == cip.MAX_NAME
     assert len(a.card_auth) == cip.MAX_CARD_AUTH
-    assert a.flags & cip.FLAG_CRM_OSHCHAD
+    
+    assert (a.flags & 0x20) == 0
     assert a.flags & cip.FLAG_HAS_IMK and a.flags & cip.FLAG_HAS_IDN
     assert a.flags & cip.FLAG_HAS_IAD
     assert (a.atc, a.pin_try, a.cvn, a.dki) == (5, 2, 0x10, 3)
+
+
+def test_atc_zero_not_invented(tmp_path):
+    a = parse(
+        tmp_path, card(app(data="<ATC>00 00</ATC><IssuerApplicationData>01</IssuerApplicationData>"))
+    ).apps[0]
+    assert a.atc == 0
 
 
 @pytest.mark.parametrize(
@@ -189,9 +197,9 @@ def test_mc_flags_and_field_truncation(tmp_path):
     ],
 )
 def test_force_aac_markers_ignored(tmp_path, extra):
-    """DOCS-PURE: kit FORCE_AAC / Blocked markers no longer set CE flag."""
+    base = parse(tmp_path, card(app())).apps[0].flags
     a = parse(tmp_path, card(app(extra=extra))).apps[0]
-    assert not a.flags & cip.FLAG_FORCE_AAC
+    assert a.flags == base
 
 
 @pytest.mark.parametrize(
@@ -199,8 +207,9 @@ def test_force_aac_markers_ignored(tmp_path, extra):
     ["<Blocked>00</Blocked>", "<Blocked/>", "<forceAac>0</forceAac>", "<x/>"],
 )
 def test_force_aac_markers_off(tmp_path, extra):
+    base = parse(tmp_path, card(app())).apps[0].flags
     a = parse(tmp_path, card(app(extra=extra))).apps[0]
-    assert not a.flags & cip.FLAG_FORCE_AAC
+    assert a.flags == base
 
 
 def test_amex_and_dpas_and_sort(tmp_path):
@@ -226,7 +235,6 @@ def test_amex_and_dpas_and_sort(tmp_path):
 
 
 def test_amex_mismatched_afl_refuses(tmp_path):
-    """DOCS-PURE: L3 AFL with no matching records → refuse (no invent)."""
     rts = rec(1, 1, "57") + rec(1, 3, "5A,5F24")
     amex = app(
         aid="A0 00 00 00 25 01 04 03",
@@ -241,7 +249,6 @@ def test_amex_mismatched_afl_refuses(tmp_path):
 
 
 def test_dda_cda_bits_passed_through_without_keys(tmp_path):
-    # Book 3 Table 41: AIP is not mutated by the parser; no ICC-key gate.
     a = parse(tmp_path, card(app(aip="5C 00"))).apps[0]
     assert a.aip == bytes.fromhex("5C00")
     assert not a.flags & cip.FLAG_HAS_ICC
@@ -383,19 +390,16 @@ def visa(afl="08 01 01 00", rts="", data=T2 + PAN, aip="7C 00", extra="", keys="
 
 
 def test_visa_afl_all_oda_refuses(tmp_path):
-    """DOCS-PURE: ODA-only AFL → no NonODA rows → refuse (no invent)."""
     with pytest.raises(ValueError, match="NonODA AFL"):
         parse(tmp_path, card(visa(afl="08 01 01 01")))
 
 
 def test_visa_afl_too_short_refuses(tmp_path):
-    """DOCS-PURE: truncated AFL → no NonODA rows → refuse."""
     with pytest.raises(ValueError, match="NonODA AFL"):
         parse(tmp_path, card(visa(afl="08", data=PAN)))
 
 
 def test_visa_short_aip_refuses(tmp_path):
-    """DOCS-PURE: qVSDC needs 2-byte AIP from CardImage."""
     with pytest.raises(ValueError, match="AIP"):
         parse(tmp_path, card(visa(aip="7C")))
 
@@ -417,7 +421,7 @@ def test_missing_fci_fields_refuse(tmp_path):
     )
 
 def test_visa_keeps_image_nonoda_afl(tmp_path):
-    """DOCS-PURE: prefer-AUC filter disabled — keep image NonODA AFL intact."""
+    """prefer-AUC filter disabled - keep image NonODA AFL intact."""
     auc = "<ApplicationUsageControl>C2 80</ApplicationUsageControl>"
     ctry = "<IssuerCountryCode>08 40</IssuerCountryCode>"
     rts = (
@@ -434,7 +438,6 @@ def test_visa_keeps_image_nonoda_afl(tmp_path):
 
 
 def test_visa_no_invent_when_afl_rows_lack_auc(tmp_path):
-    """DOCS-PURE: no best-record invent — image NonODA AFL kept as-is."""
     big = "<CardHolderName>%s</CardHolderName>" % hexs(90)
     auc = "<ApplicationUsageControl>C2 80</ApplicationUsageControl>"
     rts = (

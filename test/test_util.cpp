@@ -1,7 +1,10 @@
 #include "test_util.h"
 
+#include <dirent.h>
 #include <stdio.h>
+#include <string.h>
 
+#include <string>
 #include <vector>
 
 #include "mbedtls/bignum.h"
@@ -125,14 +128,53 @@ Bytes sha1(const Bytes& in) {
 	return out;
 }
 
-bool loadKitBlob(const char* name, CeProfile* p) {
-	std::string path = std::string(CE_TEST_BLOB_DIR) + "/" + name + ".bin";
+static bool unpackBlobFile(const std::string& path, CeProfile* p) {
 	FILE* f = fopen(path.c_str(), "rb");
 	if (!f) return false;
 	static uint8_t buf[CE_MAX_BLOB];
 	size_t n = fread(buf, 1, sizeof(buf), f);
 	fclose(f);
 	return ceProfileUnpack(buf, n, p);
+}
+
+bool loadKitBlob(const char* name, CeProfile* p) {
+	/* Exact stem, then COLLIS_/GENERATED_ prefix, then unique substring match. */
+	std::string exact = std::string(CE_TEST_BLOB_DIR) + "/" + name + ".bin";
+	if (unpackBlobFile(exact, p)) return true;
+
+	DIR* d = opendir(CE_TEST_BLOB_DIR);
+	if (!d) return false;
+	std::string suffix = std::string("_") + name + ".bin";
+	std::string needle = name;
+	std::string hit;
+	int hits = 0;
+	while (dirent* e = readdir(d)) {
+		const char* fn = e->d_name;
+		size_t len = strlen(fn);
+		if (len < 5 || strcmp(fn + len - 4, ".bin") != 0) continue;
+		std::string stem(fn, len - 4);
+		bool match = false;
+		if (stem.size() >= needle.size() + 1) {
+			std::string sfx = std::string("_") + needle;
+			if (stem.size() >= sfx.size() &&
+				stem.compare(stem.size() - sfx.size(), sfx.size(), sfx) == 0)
+				match = true;
+		}
+		if (!match && stem.find(needle) != std::string::npos) match = true;
+		if (!match) continue;
+		hits++;
+		hit = std::string(CE_TEST_BLOB_DIR) + "/" + fn;
+		if (stem.size() >= suffix.size() - 4 &&
+			stem.compare(stem.size() - needle.size(), needle.size(), needle) ==
+				0) {
+			/* Prefer exact suffix *_name over loose substring. */
+			closedir(d);
+			return unpackBlobFile(hit, p);
+		}
+	}
+	closedir(d);
+	if (hits == 1) return unpackBlobFile(hit, p);
+	return false;
 }
 
 }  // namespace cetest

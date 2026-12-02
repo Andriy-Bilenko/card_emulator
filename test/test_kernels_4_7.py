@@ -1,4 +1,3 @@
-"""Kernels 4–7 kit images: RID→kernel, GPO shape, PPSE Kernel ID."""
 from pathlib import Path
 
 import pytest
@@ -51,8 +50,7 @@ def test_k4_amex_format1_gpo(xml):
     assert a.aid[:5] == bytes.fromhex("A000000025")
     assert a.gpo[0] == 0x80
     assert prof.ppse_source == "derived-amex"
-    assert b"\x9f\x2a" not in prof.ppse  # FEIG: omit Kernel ID for Amex
-    # AIP bytes in Format-1 GPO match CardImage (no parser rewrite).
+    assert b"\x9f\x2a" not in prof.ppse
     assert a.gpo[2:4] == a.aip[:2]
     if "_ARQC_only" in xml.name:
         assert a.gpo[3] & 0x80, "ARQC-only EMV mode byte2 b8"
@@ -71,7 +69,7 @@ def test_k5_jcb_format2_not_dpas(xml):
     a = prof.apps[0]
     assert a.aid[:5] == bytes.fromhex("A000000065")
     assert a.gpo[0] == 0x77
-    # EMV Format-2: 82 AIP + 94 AFL — not Discover MagStripe (57/5F25/9F08 in GPO)
+    # EMV Format-2: 82 AIP + 94 AFL - not Discover MagStripe (57/5F25/9F08 in GPO)
     assert b"\x82" in a.gpo and b"\x94" in a.gpo
     assert not (b"\x57" in a.gpo and b"\x9f\x6b" in a.gpo)
     assert prof.ppse_source == "derived-jcb"
@@ -115,7 +113,6 @@ def test_k6_discover_emv_gpo(xml):
 
 
 def test_k6_magstripe_bad_eff_aver_lengths_refuse(tmp_path):
-    """DOCS-PURE: MagStripe 5F25/9F08 wrong length → refuse (no Collis defaults)."""
     src = _kit_xml("Discover_Card03")
     text = src.read_text()
     bad_eff = tmp_path / "Discover_Card03_badeff.xml"
@@ -162,17 +159,15 @@ def test_jcb_not_classified_as_dpas():
 
 
 def test_force_aac_kit_flags():
-    # Curated tree: FORCE_AAC kit stems may be absent; docs-pure never sets flag.
     for name in (
         "COLLIS_Amex_XP_EP008.xml",
         "COLLIS_JCB_TCI_TestCard_A.xml",
     ):
         _, prof = cip.load_profile_bytes(_kit_xml(name))
-        assert not (prof.apps[0].flags & cip.FLAG_FORCE_AAC), name
+        assert (prof.apps[0].flags & 0x80) == 0, name  # app must not use profile VALID bit
 
 
 def test_test2_dci_df3f_storage_data_element():
-    """TEST2 Kind-A: DF3F is one live-GPO object; the twin image has none."""
     blob, prof = cip.load_profile_bytes(_kit_xml("DCI_DF3F_v4_kinda"))
     assert blob[4] == cip.VERSION == 10
     a = prof.apps[0]
@@ -188,7 +183,6 @@ def test_test2_dci_df3f_storage_data_element():
 
 
 def test_three_missing_bases_parse():
-    """On-device CVM, Amex mobile CVM, and Mastercard relay resistance."""
     _, mc = cip.load_profile_bytes(_kit_xml("GENERATED_MC_MChip_on_device_CVM"))
     a = mc.apps[0]
     assert a.aip == bytes.fromhex("1A80")

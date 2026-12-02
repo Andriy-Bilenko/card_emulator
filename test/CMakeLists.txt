@@ -1,9 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(card_emulator_pivot_host LANGUAGES C CXX)
 
-# Ubuntu host test harness for the card-emulator engine
-# (ce_emulate / ce_profile / ce_isodep) -- no Arduino, no PN532, no SPIFFS.
-
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -31,9 +28,6 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(googletest)
 
 # ------------------------------------------------------------------- mbedTLS
-# ce_icc.h calls mbedtls_rsa_init(&rsa) with one argument -> mbedTLS 3.x API
-# (what ESP32 Arduino core 3.x ships). Ubuntu 22.04's libmbedtls-dev is 2.28,
-# which does not compile, so by default we build mbedTLS 3.6 from source.
 if(CE_HOST_SYSTEM_MBEDTLS)
   find_path(MBEDTLS_INCLUDE_DIR mbedtls/rsa.h)
   find_library(MBEDCRYPTO_LIBRARY mbedcrypto)
@@ -60,12 +54,15 @@ else()
 endif()
 
 # -------------------------------------------------------------------- engine
-# Real engine sources, compiled with -DCE_HOST_TEST.
+# Compiled with -DCE_HOST_TEST.
 add_library(ce_engine STATIC
   ${PIVOT_DIR}/ce_emulate.cpp
+  ${PIVOT_DIR}/ce_emulate_tlv.cpp
+  ${PIVOT_DIR}/ce_emulate_genac.cpp
+  ${PIVOT_DIR}/ce_emulate_gpo.cpp
   ${PIVOT_DIR}/ce_profile.cpp
   ${PIVOT_DIR}/ce_isodep.cpp)
-# Host stubs (Arduino / NFC / log / fake PN532).
+
 add_library(ce_host_stubs STATIC
   log_stub.cpp
   nfc_stub.cpp
@@ -88,8 +85,6 @@ if(CE_COVERAGE)
 endif()
 
 # --------------------------------------------------------------------- tests
-# Packed T6P5 blobs from card_images/**/*.xml (python card_image_parse.py) so the
-# C++ engine is also exercised against the real card images.
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 if(EXISTS ${PIVOT_DIR}/.venv/bin/python)
   set(CE_PYTHON ${PIVOT_DIR}/.venv/bin/python)
@@ -109,7 +104,7 @@ add_custom_command(
 add_custom_target(ce_blobs DEPENDS ${CE_BLOB_DIR}/.stamp)
 
 enable_testing()
-# Flattened layout: gtest sources are test_*.cpp next to stubs (*_stub.cpp).
+
 file(GLOB CE_TEST_SRC CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/test_*.cpp)
 add_executable(ce_host_tests ${CE_TEST_SRC})
 target_link_libraries(ce_host_tests PRIVATE ce_engine GTest::gtest_main)

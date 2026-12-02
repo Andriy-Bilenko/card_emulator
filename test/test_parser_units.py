@@ -320,7 +320,7 @@ def test_build_ppse():
     assert b"\x9f\x2a\x01\x02" in out
     assert out.count(b"\x9f\x2a") == 1  # amex + unknown omit it
     assert b"MC" in out
-    # Missing label → default; single-AID empty prio → default 01
+    # Missing label -> default; single-AID empty prio -> default 01
     out_def = cip.build_ppse(
         [cip.AppProfile(aid=bytes.fromhex("A0000000041010"), label=b"", prio=b"")]
     )
@@ -524,6 +524,5 @@ def test_main_offlinecam_golden(capsys):
 
 
 def test_main_default_path(capsys, monkeypatch):
-    # default is card.xml next to the script (absent) -> OSError, not ValueError
     with pytest.raises(OSError):
         _run_main([])

@@ -47,7 +47,7 @@ run_cpp() {
 
   gcovr -r "$PIVOT" \
     --object-directory "$BUILD" \
-    --filter "$PIVOT/ce_emulate\\.cpp" \
+    --filter "$PIVOT/ce_emulate(_tlv|_genac|_gpo)?\\.cpp" \
     --filter "$PIVOT/ce_profile\\.cpp" \
     --filter "$PIVOT/ce_isodep\\.cpp" \
     --print-summary \
@@ -56,7 +56,7 @@ run_cpp() {
   cat "$BUILD/coverage.txt"
   if gcovr -r "$PIVOT" \
     --object-directory "$BUILD" \
-    --filter "$PIVOT/ce_emulate\\.cpp" \
+    --filter "$PIVOT/ce_emulate(_tlv|_genac|_gpo)?\\.cpp" \
     --filter "$PIVOT/ce_profile\\.cpp" \
     --filter "$PIVOT/ce_isodep\\.cpp" \
     --fail-under-line "$CPP_MIN" >/dev/null; then

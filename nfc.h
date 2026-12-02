@@ -37,7 +37,7 @@ bool nfcOk();
  * @param why short reason string for the log line
  * @return true if the chip is usable again
  */
-bool nfcRecover(const char* why);
+bool nfcRecover(const char *why);
 
 /**
  * @brief Probe the PN532 before MODE WRITE, recover if the last probe failed
@@ -62,7 +62,7 @@ bool nfcAsTarget(uint16_t timeoutMs = 0);
  * @param cmdLen in/out length
  * @return true if a non-empty APDU was copied
  */
-bool nfcGetData(uint8_t* cmd, uint8_t* cmdLen);
+bool nfcGetData(uint8_t *cmd, uint8_t *cmdLen);
 
 /**
  * @brief Send one R-APDU via soft ISO-DEP (I-block MI chaining if > FSD INF)
@@ -70,24 +70,24 @@ bool nfcGetData(uint8_t* cmd, uint8_t* cmdLen);
  * @param apduLen length in bytes (≤ CE_MAX_APDU_REC; Visa fDDA needs 255)
  * @return true if PN532 accepted the frame(s)
  */
-bool nfcSetData(const uint8_t* apdu, size_t apduLen);
+bool nfcSetData(const uint8_t *apdu, size_t apduLen);
 
 /**
- * @brief S(WTX) — call before slow crypto (fDDA RSA) so FWT does not expire
+ * @brief S(WTX) - call before slow crypto (fDDA RSA) so FWT does not expire
  */
 bool nfcWtx(uint8_t power = 1);
 
-/** @brief Soft ISO-DEP saw a fatal RF status (release/CRC) — end session */
+/** @brief Soft ISO-DEP saw a fatal RF status (release/CRC) - end session */
 bool nfcRfDead();
 
 /**
- * @brief Prints the “AsTarget OK…” log line later, not during the RF exchange
+ * @brief Prints the “AsTarget OK...” log line later, not during the RF exchange
  * (USB printing mid-tap can break timing)
  */
 void nfcLogAsTargetDeferred();
 
 /**
- * @brief Session cleanup: drop any stashed first APDU and print that deferred
+ * @brief Session cleanup, drop any stashed first APDU and print that deferred
  * OK line if it was still pending
  */
 void nfcEndTarget();

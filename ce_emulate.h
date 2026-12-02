@@ -9,11 +9,11 @@
 /**
  * @brief Run one ISO-DEP payment session as the loaded card
  *
- * After AsTarget: read C-APDUs, answer SELECT/GPO/READ/GEN AC/… from profile
+ * After AsTarget: read C-APDUs, answer SELECT/GPO/READ/GEN AC/... from profile
  * (live AC/CDA/DDA when keys exist). Returns false if RF/TgSetData broke, else
  * true. Caller should end the AsTarget session
  */
-bool ceEmulateSession(CeProfile* p);
+bool ceEmulateSession(CeProfile *p);
 
 #ifdef CE_HOST_TEST
 /**
@@ -30,8 +30,8 @@ bool ceEmulateSession(CeProfile* p);
  * @param outLen out: R-APDU length (0 if no reply was produced)
  * @return true if a reply was produced (even an error SW)
  */
-bool ceEmulateHandleApdu(CeProfile* p, const uint8_t* cmd, uint8_t cmdLen,
-						 uint8_t* out, uint8_t outCap, uint8_t* outLen);
+bool ceEmulateHandleApdu(CeProfile *p, const uint8_t *cmd, uint8_t cmdLen,
+                         uint8_t *out, uint8_t outCap, uint8_t *outLen);
 
 /** @brief Host only: clear per-session statics (events, PDOL, flags) */
 void ceEmulateHostResetState();

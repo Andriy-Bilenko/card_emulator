@@ -8,19 +8,18 @@
 card emulator PC tool - Kind-A CardImage - T6P5 via card_image_parse, then write (simulate)
 
   listen   Own serial; print MCU logs; tee to logs/; serve via Unix socket.
-  parse    Dry-run CardImage → T6P5 (no MCU); prints reject reason on fail.
+  parse    Dry-run CardImage -> T6P5 (no MCU); prints reject reason on fail.
   read     Parse local CardImage XML, upload binary profile to MCU
   write    Sticky MODE WRITE - MCU emulates loaded profile as PICC
-  catalog  Build card_images/kind_a_application/ from strict-parse successes.
+  catalog  Scan card_images/K*/ for strict-parse OK/FAIL
 
 Examples:
   .venv/bin/python configurer.py listen --port /dev/ttyACM0
   .venv/bin/python configurer.py read --port /dev/ttyACM0 \\
-    --xml card_images/kind_a_application/.../OfflineCAM_04.xml
+    --xml card_images/K2_PayPass/GENERATED_MC_CDA_ARQC_online_F1.xml
   .venv/bin/python configurer.py write --port /dev/ttyACM0
+  .venv/bin/python configurer.py catalog
 """
-
-# BY ME TODO: read, understand/clean up
 
 from __future__ import annotations
 
@@ -33,10 +32,12 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-try:
-    import serial
-except ImportError:
-    sys.exit("Need pyserial: pip install pyserial")
+def _require_serial():
+    try:
+        import serial as _serial
+    except ImportError:
+        sys.exit("Need pyserial: pip install pyserial")
+    return _serial
 
 from card_image_parse import MAX_REC, load_profile_bytes, summarize
 
@@ -46,7 +47,7 @@ DEFAULT_LOG_DIR = HERE / "logs"
 CHUNK = 48  # hex payload chars per LOAD line (~24 bytes)
 
 # MCU log substrings we wait for after each host command (case-insensitive).
-# MODE READ/WRITE: "STATE mode=…" from ceModeSet. LOAD: ce_mode.cpp tokens.
+# MODE READ/WRITE: "STATE mode=..." from ceModeSet. LOAD: ce_mode.cpp tokens.
 EXPECT_MODE_WRITE = "mode=write"
 EXPECT_MODE_READ = "mode=read"
 EXPECT_LOAD = "LOAD ack"  # CE_MSG_LOAD_ACK
@@ -115,15 +116,15 @@ def listen_already_running(path: str) -> bool:
         return False
 
 
-def open_serial(port: str, baud: int) -> serial.Serial:
+def open_serial(port: str, baud: int):
+    serial = _require_serial()
     ser = serial.Serial()
     ser.port = port
     ser.baudrate = baud
     ser.timeout = 0.25
     ser.dsrdtr = False
     ser.rtscts = False
-    # One listen only: second open of the same CDC port steals bytes → garbled
-    # MCU logs and hung read/write waiting for acks that never arrive.
+    # One listen only
     try:
         ser.exclusive = True
     except AttributeError:
@@ -132,7 +133,7 @@ def open_serial(port: str, baud: int) -> serial.Serial:
         ser.open()
     except serial.SerialException as e:
         raise serial.SerialException(
-            f"{e} — another process has {port} open. "
+            f"{e} - another process has {port} open. "
             f"Kill it: pkill -f 'configurer.py listen' && rm -f {sock_path(port)}"
         ) from None
     time.sleep(0.4)
@@ -147,7 +148,7 @@ def open_serial(port: str, baud: int) -> serial.Serial:
     return ser
 
 
-def wait_ready(ser: serial.Serial, timeout_s: float) -> bool:
+def wait_ready(ser, timeout_s: float) -> bool:
     deadline = time.time() + timeout_s
     while time.time() < deadline:
         line = ser.readline()
@@ -158,7 +159,7 @@ def wait_ready(ser: serial.Serial, timeout_s: float) -> bool:
         low = text.lower()
         if "err no_pn532" in low:
             return False
-        if "ready" in low or "mode=idle" in low or "profile=" in low:
+        if "ready" in low or "mode=read" in low or "mode=idle" in low or "profile=" in low:
             return True
     return True
 
@@ -188,7 +189,7 @@ def line_failed(text: str) -> bool:
     )
 
 
-def send_paced(ser: serial.Serial, lines: list[str], final_expect: str,
+def send_paced(ser, lines: list[str], final_expect: str,
                timeout_s: float) -> int:
     """Send one line at a time; wait for MCU ack so CDC cannot overrun."""
     deadline = time.time() + timeout_s
@@ -200,7 +201,7 @@ def send_paced(ser: serial.Serial, lines: list[str], final_expect: str,
         ser.write((line + "\n").encode())
         ser.flush()
         show = line if len(line) < 80 else line[:77] + "..."
-        print(f"→ {show}", flush=True)
+        print(f"-> {show}", flush=True)
 
         got = False
         line_deadline = time.time() + min(8.0, timeout_s)
@@ -258,7 +259,7 @@ def send_via_socket(port: str, lines: list[str], expect: str, timeout_s: float) 
                 return 1
         cli.close()
         print(
-            "STATUS FAIL timeout — listen did not return STATUS OK. "
+            "STATUS FAIL timeout - listen did not return STATUS OK. "
             "Usually: two `listen` processes, or listen stuck on serial. "
             f"Fix: pkill -f 'configurer.py listen'; rm -f {path}; "
             "then start ONE listen and retry.",
@@ -266,7 +267,7 @@ def send_via_socket(port: str, lines: list[str], expect: str, timeout_s: float) 
         )
         return 1
     except ConnectionRefusedError:
-        # Stale sock file from a dead listen — fall back to direct serial.
+        # Stale sock file from a dead listen - fall back to direct serial.
         try:
             os.unlink(path)
         except OSError:
@@ -285,6 +286,7 @@ def send_via_socket(port: str, lines: list[str], expect: str, timeout_s: float) 
 
 def send_direct(port: str, baud: int, lines: list[str], expect: str,
                 timeout_s: float) -> int:
+    serial = _require_serial()
     try:
         ser = open_serial(port, baud)
     except serial.SerialException as e:
@@ -336,7 +338,7 @@ def cmd_read(port: str, baud: int, xml_path: Path, timeout_s: float) -> int:
     print("--- FIME parse ---", flush=True)
     print(summarize(prof), flush=True)
     print(f"profile_bytes={len(blob)} from {xml_path}", flush=True)
-    # load_profile_bytes already enforces ce_profile.h caps (incl. MAX_REC=253)
+    
     max_rec = 0
     for a in prof.apps:
         for r in a.records:
@@ -363,6 +365,7 @@ def cmd_read(port: str, baud: int, xml_path: Path, timeout_s: float) -> int:
 
 
 def cmd_listen(port: str, baud: int, log_file: Path | None) -> int:
+    serial = _require_serial()
     if log_file is None:
         stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
         log_file = DEFAULT_LOG_DIR / f"{stamp}.log"
@@ -390,7 +393,7 @@ def cmd_listen(port: str, baud: int, log_file: Path | None) -> int:
         tee.close()
         return 1
 
-    # Drain any pending boot/log lines (DTR reset is off - chip may already be up).
+    # Drain any pending boot/log lines (DTR reset is off - chip may already be up)
     deadline = time.time() + 2.5
     while time.time() < deadline:
         line = ser.readline()
@@ -463,14 +466,14 @@ def cmd_listen(port: str, baud: int, log_file: Path | None) -> int:
         return False
 
     def reconnect_serial() -> None:
-        """Close dead CDC handle and wait until port opens again. One log line."""
+        """Close dead CDC handle and wait until port opens again"""
         nonlocal ser
         fail_pending(b"STATUS FAIL serial reconnect\n")
         try:
             ser.close()
         except Exception:
             pass
-        tee.write("LOG serial dropped; waiting to reopen…")
+        tee.write("LOG serial dropped; waiting to reopen...")
         while True:
             time.sleep(1.0)
             try:
@@ -493,22 +496,22 @@ def cmd_listen(port: str, baud: int, log_file: Path | None) -> int:
             reconnect_serial()
             return
         show = line if len(line) < 80 else line[:77] + "..."
-        tee.write(f"→ {show} (from configurer)")
+        tee.write(f"-> {show} (from configurer)")
         waiting_ack = ack_for_line(line) or pending_expect
 
     try:
         while True:
-            # Drop stuck pending when client disconnects or times out — otherwise
-            # every later read/write gets STATUS FAIL busy (PG2 batch regressions).
+            # Drop stuck pending when client disconnects or times out - otherwise
+            # every later read/write gets STATUS FAIL busy
             if pending is not None:
                 if pending_dead():
-                    tee.write("LOG pending client gone — clear busy")
+                    tee.write("LOG pending client gone - clear busy")
                     fail_pending(b"")
                 elif (
                     pending_since is not None
                     and (time.monotonic() - pending_since) > PENDING_TIMEOUT_S
                 ):
-                    tee.write("LOG pending timeout — clear busy")
+                    tee.write("LOG pending timeout - clear busy")
                     fail_pending(b"STATUS FAIL timeout\n")
 
             try:
@@ -669,6 +672,35 @@ def cmd_listen(port: str, baud: int, log_file: Path | None) -> int:
         tee.close()
 
 
+def cmd_catalog(images_root: Path | None = None) -> int:
+    """Strict-parse every card_images/K*/*.xml; print OK/FAIL"""
+    import card_image_parse as cip
+
+    root = images_root or (Path(__file__).resolve().parent / "card_images")
+    if not root.is_dir():
+        print(f"CATALOG FAIL missing dir: {root}", flush=True)
+        return 1
+    ok_n = fail_n = 0
+    for d in sorted(root.glob("K*")):
+        if not d.is_dir():
+            continue
+        print(f"=== {d.name} ===", flush=True)
+        for xml in sorted(d.glob("*.xml")):
+            try:
+                blob, prof = cip.load_profile_bytes(xml)
+                apps = len(prof.apps)
+                print(
+                    f"OK  {xml.name}  apps={apps}  blob={len(blob)}",
+                    flush=True,
+                )
+                ok_n += 1
+            except Exception as e:
+                print(f"FAIL {xml.name}  reason={e}", flush=True)
+                fail_n += 1
+    print(f"CATALOG done ok={ok_n} fail={fail_n}", flush=True)
+    return 0 if fail_n == 0 and ok_n > 0 else 1
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
@@ -689,9 +721,7 @@ def main() -> int:
     if args.action == "parse":
         return cmd_parse(args.xml)
     if args.action == "catalog":
-        from catalog_kind_a import main as catalog_main
-
-        return catalog_main()
+        return cmd_catalog()
     if args.action == "listen":
         return cmd_listen(args.port, args.baud, args.log_file)
     if args.action == "read":

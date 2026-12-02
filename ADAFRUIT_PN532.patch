@@ -1,4 +1,8 @@
-# Adafruit_PN532 lab patch (vs stock 1.3.4)
+# Adafruit_PN532 patch
+#
+# Copyright (c) 2026 Andrii Bilenko <bilenko.a.uni@gmail.com>.
+# All rights reserved.
+#
 #
 # From the library directory:
 #   cd ~/Arduino/libraries/Adafruit_PN532
@@ -71,7 +75,7 @@
  
 -#define PN532_PACKBUFFSIZ 64                ///< Packet buffer size in bytes
 +// EMV READ RECORD can be ~170B+SW. 255 is max for uint8_t readdata length.
-+// (Earlier "255 desync" was confused with the sizeof→0 bug + missing T=CL.)
++// (Earlier "255 desync" was confused with the sizeof->0 bug + missing T=CL.)
 +#define PN532_PACKBUFFSIZ 300               ///< Packet buffer (raw ISO-DEP frames)
  byte pn532_packetbuffer[PN532_PACKBUFFSIZ]; ///< Packet buffer used in various
                                              ///< transactions
@@ -310,7 +314,7 @@
  
 -  // read data packet
 -  readdata(pn532_packetbuffer, 8);
-+  // TgInitAsTarget response: D5 8D Mode [InitiatorCommand…]
++  // TgInitAsTarget response: D5 8D Mode [InitiatorCommand...]
 +  _tgPendingLen = 0;
 +  memset(pn532_packetbuffer, 0, PN532_PACKBUFFSIZ);
 +  readdata(pn532_packetbuffer, PN532_PACKBUFFSIZ);
@@ -350,7 +354,7 @@
 +
 +/**************************************************************************/
 +/*!
-+    @brief  TgGetInitiatorCommand — raw frame from PCD (software ISO-DEP).
++    @brief  TgGetInitiatorCommand - raw frame from PCD (software ISO-DEP).
 +*/
 +/**************************************************************************/
 +bool Adafruit_PN532::tgGetInitiatorCommand(uint8_t *buf, uint16_t *len,
@@ -399,7 +403,7 @@
 +    return false;
 +  }
 +
-+  /* body = D5 89 Status InCommand[] → InCommand len = bodyLen - 3 */
++  /* body = D5 89 Status InCommand[] -> InCommand len = bodyLen - 3 */
 +  if (bodyLen < 3) {
 +    _tgLastErr = 5;
 +    return false;
@@ -419,7 +423,7 @@
 +
 +/**************************************************************************/
 +/*!
-+    @brief  TgResponseToInitiator — raw frame to PCD (software ISO-DEP).
++    @brief  TgResponseToInitiator - raw frame to PCD (software ISO-DEP).
 +*/
 +/**************************************************************************/
 +bool Adafruit_PN532::tgResponseToInitiator(const uint8_t *buf, uint16_t len) {
@@ -477,22 +481,22 @@
 +  pn532_packetbuffer[0] = 0x86; // TgGetData
 +  // Default 8s for POS pauses; card_emulator may use shorter for MODE polling.
 +  if (!sendCommandCheckAck(pn532_packetbuffer, 1, timeout)) {
-+    // Do not Serial.print here — CDC delay blows FWT on the next retry.
++    // Do not Serial.print here - CDC delay blows FWT on the next retry.
      return false;
    }
  
 -  // read data packet
 -  readdata(pn532_packetbuffer, 64);
-+  // Full packbuf — 64 was truncating longer C-APDUs (e.g. GENERATE AC).
-+  // Frame: … LEN LCS D5 87 STATUS DATA… → STATUS at 7, DATA at 8.
-+  // LEN = TFI+CMD+STATUS+DATA → LEN-3 = DATA length (same as InDataExchange).
++  // Full packbuf - 64 was truncating longer C-APDUs (e.g. GENERATE AC).
++  // Frame: ... LEN LCS D5 87 STATUS DATA... -> STATUS at 7, DATA at 8.
++  // LEN = TFI+CMD+STATUS+DATA -> LEN-3 = DATA length (same as InDataExchange).
 +  memset(pn532_packetbuffer, 0, PN532_PACKBUFFSIZ);
 +  readdata(pn532_packetbuffer, PN532_PACKBUFFSIZ);
 +  if (pn532_packetbuffer[3] < 3) {
 +    *cmdlen = 0;
 +    return false;
 +  }
-+  // TgGetData status != 0 → timeout / released / error.
++  // TgGetData status != 0 -> timeout / released / error.
 +  if (pn532_packetbuffer[6] == 0x87 && pn532_packetbuffer[7] != 0x00) {
 +    *cmdlen = 0;
 +    return false;
@@ -527,7 +531,7 @@
 -  if (!sendCommandCheckAck(cmd, cmdlen))
 +uint8_t Adafruit_PN532::setDataTarget(uint8_t *cmd, uint16_t cmdlen) {
 +  // PICC ISO-DEP: TgSetData only (0x8E). TgSetMetaData (0x94) is DEP-only and
-+  // returns syntax error while activated as ISO14443-4 PICC (NXP UM §7.3.18).
++  // returns syntax error while activated as ISO14443-4 PICC (NXP UM #7.3.18).
 +  // DataOut ≤262; PN532 does RF I-block chaining from FSD automatically.
 +  if (cmdlen < 1 || cmd[0] != 0x8E || cmdlen > 263)
 +    return false;
@@ -561,7 +565,7 @@
 +  /* cmdlen = PD0..PDn only (excludes TFI). Body length = TFI + cmdlen. */
 +  const uint16_t bodyLen = (uint16_t)(cmdlen + 1); /* TFI + PD */
 +  const bool extended = bodyLen > 255;
-+  /* Max DataOut for TgSetData is 262 → body ≤ 263; header ≤ 11 → ~275. */
++  /* Max DataOut for TgSetData is 262 -> body ≤ 263; header ≤ 11 -> ~275. */
 +  uint8_t packet[280];
 +  uint16_t outLen = 0;
 +
@@ -611,7 +615,7 @@
 +  uint8_t checksum = PN532_PREAMBLE + PN532_STARTCODE1 + PN532_STARTCODE2;
 +
 +  if (extended) {
-+    /* 00 00 FF FF FF LENM LENL LCS TFI PD… DCS 00 */
++    /* 00 00 FF FF FF LENM LENL LCS TFI PD... DCS 00 */
 +    packet[outLen++] = 0xFF;
 +    packet[outLen++] = 0xFF;
 +    uint8_t lenm = (uint8_t)(bodyLen >> 8);

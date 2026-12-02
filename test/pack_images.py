@@ -2,9 +2,7 @@
 """Pack card_images/**/*.xml into T6P5 blobs for the C++ host tests.
 
 usage: pack_images.py <images_dir> <out_dir>
-Writes <out_dir>/<stem>.bin for every image that parses (strict parser: images
-that raise ValueError are skipped with a note). Kernel subfolders are OK;
-blob names stay flat by stem so loadKitBlob("Name") still works.
+Writes <out_dir>/<stem>.bin for every image that parses
 """
 import sys
 from pathlib import Path

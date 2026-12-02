@@ -16,7 +16,7 @@
 #define CE_MSG_LOAD_ACK "LOAD ack"
 #define CE_MSG_PROFILE_OK "profile_ok"
 
-static CeMode gMode = CE_MODE_IDLE;
+static CeMode gMode = CE_MODE_READ;
 static uint32_t gWriteWarnMs = 0;
 
 static uint8_t gLoadBuf[CE_MAX_BLOB];
@@ -25,40 +25,42 @@ static size_t gLoadExpect = 0;
 static bool gLoading = false;
 
 void ceModeInit() {
-	gMode = CE_MODE_IDLE;
-	if (ceProfileLoad(&gProfile))
-		log("STATE mode=IDLE profile=loaded");
-	else
-		log("STATE mode=IDLE profile=empty");
-	log("ready");
+  gMode = CE_MODE_READ;
+  if (ceProfileLoad(&gProfile))
+    log("STATE mode=READ profile=loaded");
+  else
+    log("STATE mode=READ profile=empty");
+  log("ready");
 }
 
 CeMode ceModeGet() { return gMode; }
 
 void ceModeSet(CeMode m) {
-	if (m == CE_MODE_WRITE && gMode == CE_MODE_WRITE && nfcOk()) {
-		log("STATE mode=WRITE - already armed");
-		return;
-	}
+  if (m == CE_MODE_WRITE && gMode == CE_MODE_WRITE && nfcOk()) {
+    log("STATE mode=WRITE - already armed");
+    return;
+  }
 
-	gMode = m;
-	if (m == CE_MODE_READ) {
-		log("STATE mode=READ - send LOAD BEGIN/…/END with FIME profile");
-	} else if (m == CE_MODE_WRITE) {
-		if (!ceProfileIsValid(&gProfile)) ceProfileLoad(&gProfile);
-		if (!nfcTargetPrepare()) {
-			gMode = CE_MODE_IDLE;
-			log("ERR WRITE not armed - PN532 not initialised");
-			return;
-		}
-		log("STATE mode=WRITE - emulate FIME profile");
-		if (!ceProfileIsValid(&gProfile))
-			log("WARN no profile - run configurer.py read first");
-		else
-			ceProfileLogSummary(&gProfile);
-	} else {
-		log("STATE mode=IDLE");
-	}
+  gMode = m;
+  if (m == CE_MODE_READ) {
+    log("STATE mode=READ - send LOAD BEGIN/.../END with Kind-A profile");
+  } else if (m == CE_MODE_WRITE) {
+    if (!ceProfileIsValid(&gProfile))
+      ceProfileLoad(&gProfile);
+    if (!nfcTargetPrepare()) {
+      gMode = CE_MODE_READ;
+      log("ERR WRITE not armed - PN532 not initialised, back to READ");
+      return;
+    }
+    log("STATE mode=WRITE - emulate Kind-A profile");
+    if (!ceProfileIsValid(&gProfile))
+      log("WARN no profile - run configurer.py read first");
+    else
+      ceProfileLogSummary(&gProfile);
+  } else {
+    log("ERR ceModeSet unknown mode=%u, staying in READ", (unsigned)m);
+    gMode = CE_MODE_READ;
+  }
 }
 
 /**
@@ -66,10 +68,13 @@ void ceModeSet(CeMode m) {
  * char "F" -> int 15
  */
 static int hexNibble(char c) {
-	if (c >= '0' && c <= '9') return c - '0';
-	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-	return -1;
+  if (c >= '0' && c <= '9')
+    return c - '0';
+  if (c >= 'A' && c <= 'F')
+    return c - 'A' + 10;
+  if (c >= 'a' && c <= 'f')
+    return c - 'a' + 10;
+  return -1;
 }
 
 /**
@@ -82,21 +87,26 @@ static int hexNibble(char c) {
  * @param nOut the number of bytes output
  * @return true if the string was parsed successfully, false otherwise
  */
-static bool parseHexBytes(const char* s, uint8_t* out, size_t maxOut,
-						  size_t* nOut) {
-	size_t n = 0;
-	while (*s) {
-		while (*s == ' ') s++;
-		if (!*s) break;
-		int hi = hexNibble(*s++);
-		if (hi < 0 || !*s) return false;
-		int lo = hexNibble(*s++);
-		if (lo < 0) return false;
-		if (n >= maxOut) return false;
-		out[n++] = (uint8_t)((hi << 4) | lo);
-	}
-	*nOut = n;
-	return true;
+static bool parseHexBytes(const char *s, uint8_t *out, size_t maxOut,
+                          size_t *nOut) {
+  size_t n = 0;
+  while (*s) {
+    while (*s == ' ')
+      s++;
+    if (!*s)
+      break;
+    int hi = hexNibble(*s++);
+    if (hi < 0 || !*s)
+      return false;
+    int lo = hexNibble(*s++);
+    if (lo < 0)
+      return false;
+    if (n >= maxOut)
+      return false;
+    out[n++] = (uint8_t)((hi << 4) | lo);
+  }
+  *nOut = n;
+  return true;
 }
 
 /**
@@ -113,82 +123,85 @@ static bool parseHexBytes(const char* s, uint8_t* out, size_t maxOut,
  *
  * @param cmd Already-trimmed line that begins with "LOAD"
  */
-static void handleLoadLine(const char* cmd) {
-	if (strncmp(cmd, "LOAD BEGIN ", 11) == 0) {
-		gLoadExpect = (size_t)atoi(cmd + 11);
-		gLoadLen = 0;
-		gLoading = true;
-		if (gLoadExpect == 0 || gLoadExpect > CE_MAX_BLOB) {
-			log("ERR load bad size");
-			gLoading = false;
-			return;
-		}
-		log("LOAD begin expect=%u", (unsigned)gLoadExpect);
-		log("%s", CE_MSG_LOAD_ACK);
-		return;
-	}
-	if (strncmp(cmd, "LOAD END", 8) == 0) {
-		if (!gLoading || gLoadLen != gLoadExpect) {
-			log("ERR load incomplete have=%u expect=%u", (unsigned)gLoadLen,
-				(unsigned)gLoadExpect);
-			gLoading = false;
-			return;
-		}
-		if (!ceProfileUnpack(gLoadBuf, gLoadLen, &gProfile)) {
-			log("ERR load unpack failed");
-			gLoading = false;
-			return;
-		}
-		if (!ceProfileSave(&gProfile)) {
-			log("ERR load save failed");
-			gLoading = false;
-			return;
-		}
-		gLoading = false;
-		log("STATE %s bytes=%u apps=%u", CE_MSG_PROFILE_OK, (unsigned)gLoadLen,
-			gProfile.numApps);
-		ceProfileLogSummary(&gProfile);
-		// Don't touch PN532 here: past bug was re-init/SPI during USB CDC LOAD,
-		// which restricted SPI and logged false no_pn532, WRITE prepare probes
-		// later
-		return;
-	}
-	if (strncmp(cmd, "LOAD ", 5) == 0) {
-		if (!gLoading) {
-			log("ERR load not started");
-			return;
-		}
-		const char* p = cmd + 5;
-		char offHex[8];
-		size_t oi = 0;
-		while (*p && *p != ' ' && oi + 1 < sizeof(offHex)) offHex[oi++] = *p++;
-		offHex[oi] = 0;
-		while (*p == ' ') p++;
-		unsigned off = 0;
-		for (size_t i = 0; offHex[i]; i++) {
-			int v = hexNibble(offHex[i]);
-			if (v < 0) {
-				log("ERR load bad offset");
-				return;
-			}
-			off = (off << 4) | (unsigned)v;
-		}
-		uint8_t chunk[64];
-		size_t n = 0;
-		if (!parseHexBytes(p, chunk, sizeof(chunk), &n)) {
-			log("ERR load bad hex");
-			return;
-		}
-		if (off + n > gLoadExpect || off + n > CE_MAX_BLOB) {
-			log("ERR load overflow");
-			return;
-		}
-		memcpy(gLoadBuf + off, chunk, n);
-		if (off + n > gLoadLen) gLoadLen = off + n;
-		log("%s", CE_MSG_LOAD_ACK);
-		return;
-	}
-	log("ERR unknown_cmd");
+static void handleLoadLine(const char *cmd) {
+  if (strncmp(cmd, "LOAD BEGIN ", 11) == 0) {
+    gLoadExpect = (size_t)atoi(cmd + 11);
+    gLoadLen = 0;
+    gLoading = true;
+    if (gLoadExpect == 0 || gLoadExpect > CE_MAX_BLOB) {
+      log("ERR load bad size");
+      gLoading = false;
+      return;
+    }
+    log("LOAD begin expect=%u", (unsigned)gLoadExpect);
+    log("%s", CE_MSG_LOAD_ACK);
+    return;
+  }
+  if (strncmp(cmd, "LOAD END", 8) == 0) {
+    if (!gLoading || gLoadLen != gLoadExpect) {
+      log("ERR load incomplete have=%u expect=%u", (unsigned)gLoadLen,
+          (unsigned)gLoadExpect);
+      gLoading = false;
+      return;
+    }
+    if (!ceProfileUnpack(gLoadBuf, gLoadLen, &gProfile)) {
+      log("ERR load unpack failed");
+      gLoading = false;
+      return;
+    }
+    if (!ceProfileSave(&gProfile)) {
+      log("ERR load save failed");
+      gLoading = false;
+      return;
+    }
+    gLoading = false;
+    log("STATE %s bytes=%u apps=%u", CE_MSG_PROFILE_OK, (unsigned)gLoadLen,
+        gProfile.numApps);
+    ceProfileLogSummary(&gProfile);
+    // Don't touch PN532 here, past bug was re-init/SPI during USB CDC LOAD
+    // which restricted SPI and logged false no_pn532, WRITE prepare probes
+    // later
+    return;
+  }
+  if (strncmp(cmd, "LOAD ", 5) == 0) {
+    if (!gLoading) {
+      log("ERR load not started");
+      return;
+    }
+    const char *p = cmd + 5;
+    char offHex[8];
+    size_t oi = 0;
+    while (*p && *p != ' ' && oi + 1 < sizeof(offHex))
+      offHex[oi++] = *p++;
+    offHex[oi] = 0;
+    while (*p == ' ')
+      p++;
+    unsigned off = 0;
+    for (size_t i = 0; offHex[i]; i++) {
+      int v = hexNibble(offHex[i]);
+      if (v < 0) {
+        log("ERR load bad offset");
+        return;
+      }
+      off = (off << 4) | (unsigned)v;
+    }
+    uint8_t chunk[64];
+    size_t n = 0;
+    if (!parseHexBytes(p, chunk, sizeof(chunk), &n)) {
+      log("ERR load bad hex");
+      return;
+    }
+    if (off + n > gLoadExpect || off + n > CE_MAX_BLOB) {
+      log("ERR load overflow");
+      return;
+    }
+    memcpy(gLoadBuf + off, chunk, n);
+    if (off + n > gLoadLen)
+      gLoadLen = off + n;
+    log("%s", CE_MSG_LOAD_ACK);
+    return;
+  }
+  log("ERR unknown_cmd");
 }
 
 /**
@@ -202,112 +215,121 @@ static void handleLoadLine(const char* cmd) {
  *         false = nothing waiting on Serial, or line not finished yet
  */
 static bool ceModePollSerialOnce() {
-	if (!Serial.available()) return false;
+  if (!Serial.available())
+    return false;
 
-	char line[220];
-	size_t n = 0;
-	bool sawEnd = false;
-	uint32_t t0 = millis();
-	while (n + 1 < sizeof(line)) {
-		if (!Serial.available()) {
-			if (millis() - t0 > 50) break;
-			delay(1);
-			continue;
-		}
-		char c = (char)Serial.read();
-		t0 = millis();
-		if (c == '\n' || c == '\r') {
-			sawEnd = true;
-			if (c == '\r' && Serial.available()) {
-				int p = Serial.peek();
-				if (p == '\n') Serial.read();
-			}
-			break;
-		}
-		line[n++] = c;
-	}
-	line[n] = 0;
+  char line[220];
+  size_t n = 0;
+  bool sawEnd = false;
+  uint32_t t0 = millis();
+  while (n + 1 < sizeof(line)) {
+    if (!Serial.available()) {
+      if (millis() - t0 > 50)
+        break;
+      delay(1);
+      continue;
+    }
+    char c = (char)Serial.read();
+    t0 = millis();
+    if (c == '\n' || c == '\r') {
+      sawEnd = true;
+      if (c == '\r' && Serial.available()) {
+        int p = Serial.peek();
+        if (p == '\n')
+          Serial.read();
+      }
+      break;
+    }
+    line[n++] = c;
+  }
+  line[n] = 0;
 
-	if (!sawEnd) {
-		if (n + 1 >= sizeof(line)) {
-			log("ERR load line overflow");
-			while (Serial.available()) {
-				char c = (char)Serial.read();
-				if (c == '\n' || c == '\r') break;
-			}
-		}
-		return false;
-	}
+  if (!sawEnd) {
+    if (n + 1 >= sizeof(line)) {
+      log("ERR load line overflow");
+      while (Serial.available()) {
+        char c = (char)Serial.read();
+        if (c == '\n' || c == '\r')
+          break;
+      }
+    }
+    return false;
+  }
 
-	while (n && (line[n - 1] == ' ' || line[n - 1] == '\t')) line[--n] = 0;
-	size_t start = 0;
-	while (line[start] == ' ' || line[start] == '\t') start++;
-	if (!line[start]) return true;
+  while (n && (line[n - 1] == ' ' || line[n - 1] == '\t'))
+    line[--n] = 0;
+  size_t start = 0;
+  while (line[start] == ' ' || line[start] == '\t')
+    start++;
+  if (!line[start])
+    return true;
 
-	if (strncmp(line + start, "LOAD", 4) == 0) {
-		handleLoadLine(line + start);
-		return true;
-	}
+  if (strncmp(line + start, "LOAD", 4) == 0) {
+    handleLoadLine(line + start);
+    return true;
+  }
 
-	for (size_t i = start; line[i]; i++) {
-		if (line[i] >= 'a' && line[i] <= 'z')
-			line[i] = (char)(line[i] - 'a' + 'A');
-	}
-	const char* cmd = line + start;
-	log("CMD %s", cmd);
+  for (size_t i = start; line[i]; i++) {
+    if (line[i] >= 'a' && line[i] <= 'z')
+      line[i] = (char)(line[i] - 'a' + 'A');
+  }
+  const char *cmd = line + start;
+  log("CMD %s", cmd);
 
-	if (strcmp(cmd, "MODE READ") == 0)
-		ceModeSet(CE_MODE_READ);
-	else if (strcmp(cmd, "MODE WRITE") == 0)
-		ceModeSet(CE_MODE_WRITE);
-	else
-		log("ERR unknown_cmd");
-	return true;
+  if (strcmp(cmd, "MODE READ") == 0)
+    ceModeSet(CE_MODE_READ);
+  else if (strcmp(cmd, "MODE WRITE") == 0)
+    ceModeSet(CE_MODE_WRITE);
+  else
+    log("ERR unknown_cmd");
+  return true;
 }
 
 void ceModePollSerial() {
-	for (uint8_t i = 0; i < 16; i++) {
-		if (!ceModePollSerialOnce()) break;
-	}
+  for (uint8_t i = 0; i < 16; i++) {
+    if (!ceModePollSerialOnce())
+      break;
+  }
 }
 
 void ceModeLoop() {
-	ceModePollSerial();
+  ceModePollSerial();
 
-	if (gMode == CE_MODE_READ) {
-		if (gLoading || Serial.available()) return;
-		delay(5);
-		return;
-	}
+  if (gMode == CE_MODE_READ) {
+    if (gLoading || Serial.available())
+      return;
+    delay(5);
+    return;
+  }
 
-	if (gMode == CE_MODE_WRITE) {
-		if (!ceProfileIsValid(&gProfile)) {
-			uint32_t now = millis();
-			if (now - gWriteWarnMs > 3000) {
-				gWriteWarnMs = now;
-				log("WARN WRITE: no profile - configurer.py read first");
-			}
-			delay(50);
-			return;
-		}
-		if (!nfcOk()) {
-			log("ERR WRITE blocked - PN532 not initialised");
-			delay(1000);
-			return;
-		}
-		ceModePollSerial();
-		if (gMode != CE_MODE_WRITE) return;
-		/* Blocks until FEIG/dump activates; after each session re-arms for purchase. */
-		if (!nfcAsTarget(0)) {
-			log("WRITE AsTarget failed — will retry");
-			delay(300);
-			return;
-		}
-		ceEmulateSession(&gProfile);
-		nfcEndTarget();
-		/* Cool-down: tight re-AsTarget under a live FEIG field floods USB/SPI
-		 * and can wedge the host. Prefer lift-and-retap between purchases. */
-		log("WRITE session done — cool-down then re-arm");
-		delay(1500);
-	}
+  if (gMode == CE_MODE_WRITE) {
+    if (!ceProfileIsValid(&gProfile)) {
+      uint32_t now = millis();
+      if (now - gWriteWarnMs > 3000) {
+        gWriteWarnMs = now;
+        log("WARN WRITE: no profile - configurer.py read first");
+      }
+      delay(50);
+      return;
+    }
+    if (!nfcOk()) {
+      log("ERR WRITE blocked - PN532 not initialised");
+      delay(1000);
+      return;
+    }
+    ceModePollSerial();
+    if (gMode != CE_MODE_WRITE)
+      return;
+
+    if (!nfcAsTarget(0)) {
+      log("WRITE AsTarget failed - will retry");
+      delay(300);
+      return;
+    }
+    ceEmulateSession(&gProfile);
+    nfcEndTarget();
+
+    log("WRITE session done - cool-down then re-arm");
+    delay(1500);
+  }
 }

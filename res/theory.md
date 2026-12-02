@@ -3,17 +3,17 @@ Copyright (c) 2026 Andrii Bilenko <bilenko.a.uni@gmail.com>.
 All rights reserved.
 -->
 
-# theory (as of now only for kernel 2 - mastercard)
+# theory (Kernel 2 full walkthrough; Kernels 3-7 code-derived structure - see bottom)
 
 | Scheme | Typical CL kernel (EMVCo) | Rough behavior vs your two |
 |--------|---------------------------|----------------------------|
 | **Visa** | Kernel 3 (qVSDC / VCPS) | Cryptogram (+ optional fDDA `9F4B`) in **GPO**; **no** GEN AC |
-| **Mastercard** | Kernel 2 (M/Chip) | Skinny GPO → READs → **GENERATE AC** (`AE`) |
+| **Mastercard** | Kernel 2 (M/Chip) | Skinny GPO -> READs -> **GENERATE AC** (`AE`) |
 | **American Express** | Kernel 4 (Expresspay) | Own PDOL/tags (e.g. different risk/CVM objects); GPO + records; cryptogram/ODA rules **Amex-shaped**, not a copy of Visa or MC |
-| **UnionPay** | Kernel 5 | Own PDOL/AFL/AC path |
-| **JCB** | Kernel 5 (family overlap historically) | Own variant |
-| **Discover/DPAS** | Kernel 6 | Own |
-| **girocard / local** | Often proprietary or hybrid | Don’t assume PPSE→Visa/MC walk |
+| **UnionPay** | Kernel 7 (QuickPass) | Own PDOL/AFL/AC path; qVSDC-like GPO cryptogram (shares code with Visa) |
+| **JCB** | Kernel 5 | Own variant; GEN AC adds `9F50` |
+| **Discover/DPAS** | Kernel 6 | Own live GPO with mandatory tag set |
+| **girocard / local** | Often proprietary or hybrid | Don’t assume PPSE->Visa/MC walk |
 
 
 Collis CardImage, FIME images - XML bank card images
@@ -110,8 +110,8 @@ POS:   E0 80                 RATS  (Request for Answer To Select)
 CARD:  0D 52 46 49 44 49 4F 74 20 50 4E 35 33 32
                              ATS  (Answer To Select)
                              0D             = length 13
-                             52 46 … 35 33 32 = ASCII "RFIDIOt PN532"
-POS:   0A 00 A4 …            I-block + APDU (ISO-14443-4 / ISO-DEP started)
+                             52 46 ... 35 33 32 = ASCII "RFIDIOt PN532"
+POS:   0A 00 A4 ...            I-block + APDU (ISO-14443-4 / ISO-DEP started)
 ```
 
 upon `RATS / ATS - open the smart channel` we get `[ ISO-14443-4 (ISO-DEP) blocks ] I-blocks / R-blocks / S-blocks (ISO-DEP)` in our communication. After ATS, FWT (Frame Waiting Time) applies - max time the POS waits for the card’s next RF reply
@@ -163,7 +163,7 @@ two-byte tag (two-byte if first five bits are set 0b00011111/0x1F):
 │  │  │  └─ YYMMDD expiry (2026-12-31)
 │  │  └─ length 3
 │  └─ second tag byte
-└─ first → tag 5F24
+└─ first -> tag 5F24
 
 long-length (over 127 bytes):
 70 82 01 2C <300 bytes>
@@ -518,7 +518,7 @@ card response:
       AC 65 F9 3D 83 73 B3 03 E7 2A EB CA 29 A1 0B A3
       59 EC D1 53 AE 34 D8 2A CC EC 98 92 69 2D D4 21
       └─ 176-byte issuer-signed certificate of the card public key
-         POS: verify with issuer key → recover ICC modulus pieces
+         POS: verify with issuer key -> recover ICC modulus pieces
          combine with read #5 (9F47 exponent, 9F48 remainder)
          result = ICC public key for DDA/CDA signatures later
 90 00
@@ -545,7 +545,7 @@ type is being decided in AIP bytes during GPO and by whether POS supports it
 ```
 6A 03 01                       recovered SSAD, algorithm SHA-1
 [ DAC 2 bytes ]                here currently missing, sent in GEN AC (if found stored as 9F45 tag, else 00 00)
-BB BB BB …                     padding
+BB BB BB ...                     padding
 61 1A 91 6F 20 7D 45 25 97 A2 0F 2F 54 D3 8F 77 F8 EF 4F DC
 └─ 20-byte (160 bit) SHA-1 hash the bank sealed
 BC                                   trailer
@@ -795,7 +795,7 @@ Only runs after step 8 returned ARQC and step 9 got a host answer.
 Data list is CDOL2 (tag `8D`) instead of CDOL1
 On this image, issuer-auth check (ARPC) also happens here inside tag `91` (if step 10 skipped)
 
-POS request (host approved → ask TC):
+POS request (host approved -> ask TC):
 ```
 80 AE 40 00 1D FF 27 D6 2A 9F 7E 1D 44 30 30 30 30 00 00 00 00 00 00 0E EC 85 36 DF 6D 9E 21 04 09 2E 00
 │  │  │  │  │  └──────────────────── CDOL2 related values (29 bytes) ─────────────────────┘ 
@@ -841,6 +841,210 @@ card response:
                                                    00 00 00 00 00 00 29 FF = counters
 90 00                                
 ```
+
+
+---
+
+# Kernels 3-7 - structure walkthroughs (emulator side)
+
+**How to read this part.** The Kernel 2 walkthrough above is a captured-style example with full bytes. The sections below are *different*: every flow is taken from the code paths in `ce_emulate.cpp`, `ce_emulate_gpo.cpp`, `ce_emulate_genac.cpp`, `ce_emulate_tlv.cpp`, `ce_crypto.h`, `ce_icc.h` (comments citing EMV Contactless Book C-n are quoted from those files), plus `docs/ai/DOMAIN_KNOWLEDGE.md`.
+
+- **No real cryptogram bytes are shown.** Layouts are *schematic*: tags are named, values are `<field:length>` placeholders. Exact cryptogram, SDAD, IAD and ATC bytes depend on the CardImage keys, PAN/PSN, ATC and the reader's PDOL/CDOL data.
+- Nothing here was captured from a terminal. Nothing here is a claim that a given reader accepts the exchange (see "Limitations" at the end).
+- Where I could not confirm a detail from code or local docs, it says *not verified*.
+
+Common steps for all kernels (same code): `SELECT PPSE` (PPSE blob built by the host parser, kernel ID `9F2A` from the RID map; Amex entry omits `9F2A` on purpose) -> `SELECT AID` (exact match, then prefix match for partial AID ≥ 5 bytes) -> `GPO`. Any APDU with CLA other than `00`/`80` gets `6E00`; unsupported INS gets `6D00`.
+
+Common live-cryptogram rule (`compute_ac` in `ce_crypto.h`): Option-A UDK from IMK + PAN/PSN -> session key from ATC -> ISO 9797-style Retail MAC over *the data the reader supplied* (CDOL1 data for GEN AC; PDOL related data for GPO-cryptogram kernels). The same derivation is used regardless of CVN (`cvn`/`dki` are not consulted); the code comment says issuer-side verification and any second algorithm are out of scope. Missing IMK/PAN -> the builder returns failure and the engine answers `6985`. The ATC comes from the image as-is (no "ATC = 1" fallback); it is incremented and persisted after a successful live response.
+
+## Kernel 3 - Visa qVSDC (payWave)
+
+**Flag:** `CE_FLAG_QVSDC` (app). **Cryptogram is in the GPO response; `GENERATE AC` (`AE`) is refused with `6985`.** (`ce_emulate.cpp`, `buildQvsdcGpo` in `ce_emulate_gpo.cpp`, Book C-3.)
+
+### Step 1-3: PPSE and SELECT AID
+Same shape as the Mastercard section: PPSE returns the entry with the AID and the kernel ID `9F2A` (the parser fills it from its RID map; Visa -> `03` per DOMAIN_KNOWLEDGE); SELECT AID returns the image's FCI, which carries the **PDOL (`9F38`)** from the image. Bytes come from the CardImage, not from the engine.
+
+### Step 4: GPO request (reader -> emulator)
+```
+80 A8 00 00 Lc 83 L  <PDOL related data, in the order of the image's PDOL template>  00
+                      e.g. 9F66 TTQ(4) | 9F02 Amount(6) | 9F37 UN(4) | 5F2A Currency(2) | ...
+```
+The engine stores the *value* of tag `83` as PDOL related data. It then locates fields by **walking the image PDOL template** (`pdolFindTag`), not by fixed offsets: TTQ `9F66`(4) and, when ODA is chosen, `9F37`(4), `9F02`(6), `5F2A`(2) are required to be present. Missing TTQ or all-zero TTQ -> refuse (`6985`).
+
+### Decision made from TTQ (code, Book C-3 comments)
+| TTQ bit | Meaning used by code |
+|---------|----------------------|
+| byte1 `0x20` | offline data authentication supported |
+| byte1 `0x01` | ODA for online authorizations |
+| byte2 `0x80` | online cryptogram required -> CID = ARQC `80` |
+| byte2 `0x40` | CVM required -> online-PIN bit forced into CTQ `9F6C` byte 1 |
+
+- fDDA path (`odaPath`) when `(byte1&0x01) || ((byte1&0x20) && !(byte2&0x80))` **and** the image supplies ODA AIP + ODA AFL entries.
+- Otherwise: online NonODA path - AIP/AFL from the image's static GPO with ODA-span AFL entries removed. Needs an AFL (Visa) or the engine refuses.
+- CID: `40` (TC) unless TTQ byte2 `0x80` -> `80` (ARQC).
+- `9F10` IAD is mandatory; empty -> refuse. If IAD length ≥ 18 bytes its last 4 bytes are overwritten by the first 4 bytes of the AC (short Visa IAD ends in CVR and is left alone).
+
+### Step 4 response (emulator -> reader), schematic
+```
+77 L
+   82 02 <AIP:2>                      from image (ODA AIP on fDDA path)
+   [94 L <AFL:4n>]                    from image, NonODA entries on online path
+   [57 L <Track2 equiv>]              only if the AFL does not already return 57
+   [5F20 L <name>]                    only if not in AFL
+   5F34 01 <PSN>                      only if not in AFL
+   9F10 L <IAD>                       from image (AC overlay if len >= 18)
+   9F26 08 <AC:8>                     computed live
+   9F27 01 <CID>                      40 or 80
+   9F36 02 <ATC:2>                    image ATC
+   [9F4B L <SDAD>]                    fDDA path only
+   9F6C 02 <CTQ:2>                    image CTQ, online-PIN bit per TTQ
+   [9F6E 04 <FFI>]                    if image has it
+   <image objects tagged CE_OBJ_GPO>  via emitObjs
+90 00
+```
+Exact bytes of `9F26`, `9F4B` depend on keys, ATC and the reader's PDOL values.
+
+### fDDA SDAD (`9F4B`) construction (code, C-3 #5.6.2.1 / C-7 Table 4-10 comments)
+Body before signing (ICC modulus length `nic`):
+```
+<format> 01 <LDD> 08 <IDN:8> <ATC:2> <CID> <AC:8> BB..BB      (nic-22 bytes)
+format: 05 for TC, 95 for ARQC;  IDN from ICC IDN key + ATC (mk_idn)
+```
+Then ISO 9796-2: `6A || body || SHA-1(body || terminal dynamic data) || BC`, RSA-signed with the ICC key. Terminal dynamic data = `9F37 || 9F02 || 5F2A || 9F69(card auth data from image, if any)` taken from the PDOL values.
+The engine sends S(WTX) first (`nfcWtx(2)`) - real on soft ISO-DEP, **no-op on HW ISO-DEP** (see `docs/ai/ANDROID_READINESS.md`).
+
+### Step 5: READ RECORD
+`00 B2 <rec> <(SFI<<3)|4> 00` for each AFL entry; records are returned from the image **exactly as stored** and must already end with `90 00` (no auto-append). Missing record -> `6A83`.
+
+### After GPO
+No GEN AC. If a reader sends `AE` anyway -> `6985`. If it does `GET DATA` (`CA`): ATC (`9F36`), PIN try (`9F17`) or a tag found in an image record, else `6A88`.
+
+### Curated images
+See `docs/ai/CURATED_IMAGES.md` (K3 table; fDDA R-APDU may exceed 253 bytes -> soft ISO-DEP alternate mentioned there).
+
+## Kernel 4 - American Express Expresspay
+
+(`ce_emulate.cpp`, `ce_emulate_genac.cpp`; tests `test_kernels_4_7.cpp`; Book C-4 referenced only via comments there.)
+
+### Step 1-3
+- PPSE entry built by the parser; **`9F2A` deliberately omitted** for Amex (parser comment: FEIG candidate filter aborted with `9F2A=04` present).
+- **Partial AID select:** if the reader's SELECT data is a prefix (≥ 5 bytes) of the card AID, the app is selected (comment example: `A00000002501` -> `A0000000250104..`).
+
+### Step 4: GPO
+Static: the engine returns the image's GPO bytes unchanged (`a->gpo`). Tests show Expresspay GPO in **Format 1** (`80 ...`: AIP then AFL) from the kit images; AIP byte 2 bit 8 distinguishes EMV mode (`... 80`) from MagStripe-only (`19 00`, per test comments "expected Try Another Interface on C-4 readers").
+```
+80 L <AIP:2> <AFL:4n> 90 00        (schematic, bytes from the CardImage)
+```
+Not a live GPO builder: Amex does not go through `buildQvsdcGpo`.
+
+### Step 5: READ RECORD
+As above (image records, must include `90 00`).
+
+### Step 6: GENERATE AC (live, `buildGenAc`)
+```
+80 AE <P1> 00 Lc <CDOL1 related data> 00
+P1: 00 AAC | 40 TC | 80 ARQC (| +10 = CDA requested)
+```
+- Amex CDOL1 is often only `9F37` (4 bytes); the engine requires `lc >= sum(CDOL1 lengths)` and `lc > 0`.
+- AC = MAC over the CDOL1 data (see common rule). Needs `HAS_IMK`, `HAS_LIVE_AC`, PAN.
+- CID = the reader's AC type from P1 (the CDA bit is **not** OR-ed into CID).
+- Response (schematic):
+```
+77 L
+   9F27 01 <CID>
+   9F36 02 <ATC>
+   9F26 08 <AC>                       (omitted when CDA is returned instead)
+   [9F4B L <SDAD>]                    CDA, only if P1 asked and image has ICC key
+   [9F10 L <IAD>]                     from image; if absent, session log: "WARN GENAC omit_IAD"
+   <image objects tagged CE_OBJ_GENAC>   e.g. 9F71 (mobile CVM results) for the mobile CVM image
+90 00
+```
+CDA SDAD: `05 01 <LDD> 08 <IDN> <CID> <AC> <TDH:20> BB..` with `TDH = SHA-1(PDOL data || CDOL1 data || clear response TLVs)`, signed per the 9796-2 recipe above with the 4-byte UN as terminal dynamic data (`ce_icc.h`).
+
+### Not verified
+Amex-specific CVM and cryptogram rules beyond what is in the image + the code above (the theory table's "Amex-shaped" wording is informal).
+
+## Kernel 5 - JCB
+
+(`RID A000000065`; code comments cite Book C-5 #3.8.3, Tables 4-3/4-4, Req 3.8.1.8.)
+
+- PPSE carries `9F2A` = `05` (asserted in `test_kernels_4_7.cpp`).
+- **GPO is static**: image `77 ... 82 ... 94 ...` returned unchanged; tests assert tag `94` present and tag `57` absent.
+- READ RECORD from image.
+- **GENERATE AC** is the same live path as Kernel 4 (`buildGenAc`) with one JCB addition: **`9F50` Cardholder Verification Status is always emitted** in EMV-mode GEN AC (Tables 4-3/4-4). Value comes from the image (`CardholderVerificationStatus`, 1 byte, `CE_OBJ_GENAC`); if the image omits it the engine emits `00` (No CVM); a length != 1 -> refuse.
+```
+77 L
+   9F27 01 <CID>   9F36 02 <ATC>   [9F26 08 <AC>]   [9F4B L <SDAD>]
+   [9F10 L <IAD>]  9F50 01 <CV Status>  <image GENAC objects>
+90 00
+```
+- Book C-5 #3.8.3 values quoted in code: `00` No CVM, `10` Signature, `20` Online PIN, `3x` CDCVM.
+
+## Kernel 6 - Discover / Diners D-PAS
+
+(`isDpasApp`: RIDs `A000000152` and `A000000324`; `buildDpasGpo`; Book C-6 Fig 3-9 / 3-10 / Table 4-4 per code comments.)
+
+### GPO is always live
+A static `82|94` GPO alone fails Fig 3-9 (Outcome *Try Another Interface*), so the engine builds the GPO. Requirements (refuse otherwise): IMK, live-AC flag, PAN, **Track2 present**, **IAD present** (no more invented 8-byte IAD), **`9F71` (CPR) 2 bytes, not `0000`**, from the image (`CardProcessingRequirements`).
+
+### Mandatory tags (Fig 3-9, every GPO): `82`, `9F36`, `9F10`, `9F27`, `9F71`; plus `9F26`.
+- AIP/AFL are read from the image's static GPO (`82 02 ..`, `94 ..`).
+- CID is fixed `80` (ARQC, no CDA; Table 4-4 *Online Processing*). There is no `9F4B` in this GPO.
+- AC = MAC over the PDOL related data; IAD ≥ 18 bytes gets the AC overlay.
+
+### Two response shapes (schematic)
+EMV mode (image AFL present - tag `94`):
+```
+77 L  82 02 <AIP>  9F36 02 <ATC>  9F10 L <IAD>  9F26 08 <AC>  9F27 01 80
+      9F71 02 <CPR>  94 L <AFL>  <image objects CE_OBJ_GPO, e.g. DF3F>
+90 00           (no 57 / 5F34 - asserted by EmvGpoHasAflAndMandatoryC6Tags)
+```
+MagStripe mode (no AFL):
+```
+77 L  82 02 <AIP>  9F36 02 <ATC>  9F10 L <IAD>  9F26 08 <AC>  9F27 01 80
+      9F71 02 <CPR>  57 L <Track2>  5F34 01 <PSN>  5F25 03 <eff>  9F08 02 <app ver>
+      <image objects>
+90 00           (5F25 / 9F08 must come from the image; missing -> refuse)
+```
+Image-supplied extras (e.g. `DF3F` storage data element) travel through `CE_OBJ_GPO` objects; the tag value comes from the object, not from engine tag switches.
+
+### After GPO
+READ RECORD for AFL entries (EMV mode), served from the image. `AE` takes the generic dispatch (`6985` if the app has `CE_FLAG_QVSDC`, else `buildGenAc`); whether a Discover reader sends `GENERATE AC` after this GPO is *not verified here*.
+
+## Kernel 7 - UnionPay QuickPass
+
+(`RID A000000333`; shares `buildQvsdcGpo` with Visa; Book C-7 Tables 4-3 / 4-9 / 4-10 per code comments.)
+
+Differences from Kernel 3 (all in `buildQvsdcGpo`):
+
+| Aspect | Visa K3 | UnionPay K7 |
+|--------|---------|-------------|
+| CID when no fDDA | `40` if TTQ allows offline | **`80` ARQC** (Table 4-3 ARQC-without-ODA) |
+| AFL in GPO when no ODA | NonODA AFL required | **omitted** (AIP only) |
+| `9F10` | required | required (C-7 Table 4-3) |
+| Kernel ID in PPSE (`9F2A`, parser RID map) | `03` | `07` |
+
+Online (no-ODA) response, schematic:
+```
+77 L  82 02 <AIP>  [57 L <Track2>]  [5F20 L <name>]  5F34 01 <PSN>
+      9F10 L <IAD>  9F26 08 <AC>  9F27 01 80  9F36 02 <ATC>  9F6C 02 <CTQ>
+      <image objects>
+90 00
+```
+fDDA path (TTQ requests ODA and the image has ODA AIP/AFL + ICC key): as K3 with `94`, `9F4B` added; same SDAD format and terminal dynamic data.
+The `A0 00 00 03 33` RID drives UnionPay-specific branches; **the UnionPay kernel number in the table at the top of this file is 7**.
+
+## K2 limitations: RRP and CVC3 (INS `EA`, `2A`)
+
+- **`EA` (EXCHANGE RELAY RESISTANCE DATA):** only if the CardImage declares `RelayResistanceSupported=01`; otherwise `6D00` ("no RRP"). The reply is `<entropy XOR FF:4> 0000 FFFF 8000 9000` = device entropy, min `0`, max `FFFF`, estimate `8000` (units of 10 µs per code comment). **These timing values are a placeholder, not measured RF latency.** Whether a Mastercard kernel's RRP window accepts them is *unmeasured*.
+- **`2A` (COMPUTE CRYPTOGRAPHIC CHECKSUM, CVC3, mag-stripe mode):** not implemented. `CeApp` has no MasterKeyCVC3 field, so the engine answers `6985` (`6A82` with no app selected). No CVC3 is computed or invented.
+
+## Limitations of everything in this file
+
+- Host coverage and unit tests are **not** terminal approval (`docs/ai/KNOWN_LIMITATIONS.md`).
+- **Android:** DESIGNED / UNVERIFIED; no device tested (`docs/ai/ANDROID_READINESS.md`).
+- RF-level facts (ATQA/SAK/UID, HW ISO-DEP framing, WTX on HW being a no-op) are from source, not measured on air.
+- Scheme CRM rules not present in the local Books are not implemented; missing image data -> refusal (DOCS-PURE).
 
 
 # TODO: where did I learn all this info from?
